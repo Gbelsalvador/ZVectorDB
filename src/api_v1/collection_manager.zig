@@ -11,6 +11,7 @@ pub const Manager = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     entries: std.StringHashMap(Entry),
+    search_shards: std.ArrayList([]const u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !Manager {
         var manager = Manager{ .allocator = allocator, .io = io, .entries = std.StringHashMap(Entry).init(allocator) };
@@ -37,6 +38,8 @@ pub const Manager = struct {
     }
 
     pub fn deinit(self: *Manager) void {
+        for (self.search_shards.items) |name| self.allocator.free(name);
+        self.search_shards.deinit(self.allocator);
         var iterator = self.entries.iterator();
         while (iterator.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -49,6 +52,31 @@ pub const Manager = struct {
     pub fn get(self: *Manager, name: []const u8) ?*Engine {
         const entry = self.entries.get(name) orelse return null;
         return entry.engine;
+    }
+
+    /// Configure the additional local collections queried by every search.
+    /// Names are copied so they remain valid for the server lifetime.
+    pub fn configureSearchShards(self: *Manager, names: []const []const u8) !void {
+        if (names.len > 64) return error.TooManySearchShards;
+        var replacement = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (replacement.items) |name| self.allocator.free(name);
+            replacement.deinit(self.allocator);
+        }
+        for (names) |name| {
+            if (!isValidName(name) or !self.entries.contains(name)) return error.InvalidSearchShard;
+            for (replacement.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) return error.DuplicateSearchShard;
+            }
+            try replacement.append(self.allocator, try self.allocator.dupe(u8, name));
+        }
+        for (self.search_shards.items) |name| self.allocator.free(name);
+        self.search_shards.deinit(self.allocator);
+        self.search_shards = replacement;
+    }
+
+    pub fn configuredSearchShards(self: *const Manager) []const []const u8 {
+        return self.search_shards.items;
     }
 
     pub fn create(self: *Manager, name: []const u8) !void {

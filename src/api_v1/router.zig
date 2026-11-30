@@ -54,35 +54,43 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
     if (std.mem.eql(u8, resource, "search") and std.mem.eql(u8, request.method, "POST")) {
         var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
         defer parsed.deinit();
+        var requested = std.ArrayList([]const u8).empty;
+        defer requested.deinit(allocator);
+        var explicit_shards = false;
         if (parsed.value == .object) {
             if (parsed.value.object.get("shards")) |shards_value| {
+                explicit_shards = true;
                 if (shards_value != .array or shards_value.array.items.len == 0 or shards_value.array.items.len >= search.ShardLimit)
                     return response(allocator, 400, "{\"error\":\"invalid_shards\"}");
-                const max_count = shards_value.array.items.len + 1;
-                const engines = try allocator.alloc(*Engine, max_count);
-                defer allocator.free(engines);
-                const names = try allocator.alloc([]const u8, max_count);
-                defer allocator.free(names);
-                engines[0] = engine;
-                names[0] = collection_name;
-                var count: usize = 1;
                 for (shards_value.array.items) |shard_value| {
                     if (shard_value != .string or shard_value.string.len == 0)
                         return response(allocator, 400, "{\"error\":\"invalid_shards\"}");
-                    const shard_name = shard_value.string;
-                    var duplicate = false;
-                    for (names[0..count]) |existing| {
-                        if (std.mem.eql(u8, existing, shard_name)) duplicate = true;
-                    }
-                    if (duplicate) continue;
-                    const shard_engine = manager.get(shard_name) orelse return response(allocator, 404, "{\"error\":\"shard_not_found\"}");
-                    engines[count] = shard_engine;
-                    names[count] = shard_name;
-                    count += 1;
+                    try requested.append(allocator, shard_value.string);
                 }
-                const result = search.executeSharded(allocator, engines[0..count], names[0..count], request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
-                return .{ .status = if (result == null) 400 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"query_required\"}") };
             }
+        }
+        if (!explicit_shards) try requested.appendSlice(allocator, manager.configuredSearchShards());
+        if (requested.items.len != 0) {
+            const engines = try allocator.alloc(*Engine, requested.items.len + 1);
+            defer allocator.free(engines);
+            const names = try allocator.alloc([]const u8, requested.items.len + 1);
+            defer allocator.free(names);
+            engines[0] = engine;
+            names[0] = collection_name;
+            var count: usize = 1;
+            for (requested.items) |shard_name| {
+                var duplicate = false;
+                for (names[0..count]) |existing| {
+                    if (std.mem.eql(u8, existing, shard_name)) duplicate = true;
+                }
+                if (duplicate) continue;
+                const shard_engine = manager.get(shard_name) orelse return response(allocator, 404, "{\"error\":\"shard_not_found\"}");
+                engines[count] = shard_engine;
+                names[count] = shard_name;
+                count += 1;
+            }
+            const result = search.executeSharded(allocator, engines[0..count], names[0..count], request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
+            return .{ .status = if (result == null) 400 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"query_required\"}") };
         }
         const result = search.execute(allocator, engine, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
         return .{ .status = if (result == null) 400 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"query_required\"}") };

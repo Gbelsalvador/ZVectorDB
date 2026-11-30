@@ -61,6 +61,18 @@ pub fn main(init: std.process.Init) !void {
             8080;
         var manager = try ApiV1.CollectionManager.init(allocator, init.io);
         defer manager.deinit();
+        if (command_index + 2 < args.len) {
+            if (!std.mem.eql(u8, args[command_index + 2], "--shards") or command_index + 3 >= args.len)
+                return error.InvalidServerOption;
+            var shard_names = std.ArrayList([]const u8).empty;
+            defer shard_names.deinit(allocator);
+            var names = std.mem.splitScalar(u8, args[command_index + 3], ',');
+            while (names.next()) |name| {
+                if (name.len == 0) return error.InvalidServerOption;
+                try shard_names.append(allocator, name);
+            }
+            try manager.configureSearchShards(shard_names.items);
+        }
         try ApiV1.HttpServer.serve(init.io, allocator, &manager, port);
         return;
     }

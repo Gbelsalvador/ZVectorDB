@@ -200,6 +200,8 @@ Ancienne mesure observée sous Windows avec le même protocole de recherche mais
 
 La recherche BM25 accepte aussi un tableau facultatif `shards` : `{"query":"zig","shards":["articles_1","articles_2"]}`. La collection dans l’URL et celles du tableau sont interrogées, puis leurs meilleurs résultats sont fusionnés; chaque résultat inclut `shard` et son `id` local. Les noms doivent désigner des collections existantes dans le même processus; jusqu’à 64 collections sont interrogées. Les requêtes sans `shards` gardent le format de réponse local. Cela fournit le routage multi-shards dans le serveur actuel, mais ne contacte pas encore des processus distants.
 
+Pour configurer des shards par défaut au démarrage, passez leurs noms après le port : `zig build run -- server 8080 --shards articles_1,articles_2`. Chaque recherche de collection interroge alors cette collection et les shards configurés. Le champ JSON `shards`, lorsqu’il est présent, remplace cette configuration pour cette requête.
+
 Le serveur HTTP expose le moteur sur `127.0.0.1` (port `8080` par défaut). Lancez-le avec:
 
 ```sh
