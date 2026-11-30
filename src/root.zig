@@ -4,6 +4,7 @@ const Io = std.Io;
 
 pub const Engine = @import("engine.zig").Engine;
 pub const ApiV1 = @import("api_v1/root.zig");
+pub const Distributed = @import("distributed.zig");
 
 /// This is a documentation comment to explain the `printAnotherMessage` function below.
 ///

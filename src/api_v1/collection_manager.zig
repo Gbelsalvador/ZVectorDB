@@ -11,6 +11,9 @@ pub const Manager = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     entries: std.StringHashMap(Entry),
+    search_shards: std.ArrayList([]const u8) = .empty,
+    search_peers: std.ArrayList([]const u8) = .empty,
+    cluster_token: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !Manager {
         var manager = Manager{ .allocator = allocator, .io = io, .entries = std.StringHashMap(Entry).init(allocator) };
@@ -37,6 +40,11 @@ pub const Manager = struct {
     }
 
     pub fn deinit(self: *Manager) void {
+        for (self.search_shards.items) |name| self.allocator.free(name);
+        self.search_shards.deinit(self.allocator);
+        for (self.search_peers.items) |peer| self.allocator.free(peer);
+        self.search_peers.deinit(self.allocator);
+        if (self.cluster_token) |token| self.allocator.free(token);
         var iterator = self.entries.iterator();
         while (iterator.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -49,6 +57,63 @@ pub const Manager = struct {
     pub fn get(self: *Manager, name: []const u8) ?*Engine {
         const entry = self.entries.get(name) orelse return null;
         return entry.engine;
+    }
+
+    /// Configure the additional local collections queried by every search.
+    /// Names are copied so they remain valid for the server lifetime.
+    pub fn configureSearchShards(self: *Manager, names: []const []const u8) !void {
+        if (names.len > 64) return error.TooManySearchShards;
+        var replacement = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (replacement.items) |name| self.allocator.free(name);
+            replacement.deinit(self.allocator);
+        }
+        for (names) |name| {
+            if (!isValidName(name) or !self.entries.contains(name)) return error.InvalidSearchShard;
+            for (replacement.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) return error.DuplicateSearchShard;
+            }
+            try replacement.append(self.allocator, try self.allocator.dupe(u8, name));
+        }
+        for (self.search_shards.items) |name| self.allocator.free(name);
+        self.search_shards.deinit(self.allocator);
+        self.search_shards = replacement;
+    }
+
+    pub fn configuredSearchShards(self: *const Manager) []const []const u8 {
+        return self.search_shards.items;
+    }
+
+    pub fn configureSearchPeers(self: *Manager, peers: []const []const u8) !void {
+        if (peers.len > 64) return error.TooManySearchPeers;
+        var replacement = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (replacement.items) |peer| self.allocator.free(peer);
+            replacement.deinit(self.allocator);
+        }
+        for (peers) |peer| {
+            const separator = std.mem.indexOfScalar(u8, peer, '=') orelse return error.InvalidSearchPeer;
+            if (separator == 0 or !std.mem.startsWith(u8, peer[separator + 1 ..], "http://")) return error.InvalidSearchPeer;
+            for (replacement.items) |existing| {
+                const existing_separator = std.mem.indexOfScalar(u8, existing, '=') orelse unreachable;
+                if (std.mem.eql(u8, existing[0..existing_separator], peer[0..separator])) return error.DuplicateSearchPeer;
+            }
+            try replacement.append(self.allocator, try self.allocator.dupe(u8, peer));
+        }
+        for (self.search_peers.items) |peer| self.allocator.free(peer);
+        self.search_peers.deinit(self.allocator);
+        self.search_peers = replacement;
+    }
+
+    pub fn configuredSearchPeers(self: *const Manager) []const []const u8 {
+        return self.search_peers.items;
+    }
+
+    pub fn setClusterToken(self: *Manager, token: []const u8) !void {
+        if (token.len < 16 or token.len > 256) return error.InvalidClusterToken;
+        const owned = try self.allocator.dupe(u8, token);
+        if (self.cluster_token) |current| self.allocator.free(current);
+        self.cluster_token = owned;
     }
 
     pub fn create(self: *Manager, name: []const u8) !void {
@@ -88,7 +153,8 @@ pub const Manager = struct {
             error.FileNotFound => {},
             else => return err,
         };
-        for (.{ ".CURRENT", ".snapshot.0", ".snapshot.1" }) |suffix| {
+        const suffixes = [_][]const u8{ ".CURRENT", ".snapshot.0", ".snapshot.1" };
+        for (suffixes) |suffix| {
             const path = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ paths.database, suffix });
             defer self.allocator.free(path);
             std.Io.Dir.cwd().deleteFile(self.io, path) catch |err| switch (err) {
@@ -202,7 +268,8 @@ fn deleteCollectionFiles(io: std.Io, allocator: std.mem.Allocator, name: []const
     std.Io.Dir.cwd().deleteFile(io, paths.database) catch {};
     std.Io.Dir.cwd().deleteFile(io, paths.hnsw) catch {};
     std.Io.Dir.cwd().deleteFile(io, wal_path) catch {};
-    for (.{ ".CURRENT", ".snapshot.0", ".snapshot.1" }) |suffix| {
+    const suffixes = [_][]const u8{ ".CURRENT", ".snapshot.0", ".snapshot.1" };
+    for (suffixes) |suffix| {
         const path = std.fmt.allocPrint(allocator, "{s}{s}", .{ paths.database, suffix }) catch continue;
         defer allocator.free(path);
         std.Io.Dir.cwd().deleteFile(io, path) catch {};
