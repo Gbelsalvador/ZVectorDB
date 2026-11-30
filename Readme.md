@@ -1,5 +1,11 @@
 # ZvectorDB
 
+## Primitives de distribution
+
+`src/distributed.zig` expose des briques indépendantes du transport réseau : placement déterministe par rendezvous hashing (primaire et réplicas), détection par heartbeat, suivi de terme et de vote pour une élection, validation du quorum majoritaire, interface d’envoi de WAL aux pairs, calcul d’un plan de déplacement de plages et fusion/déduplication des résultats de recherche par shard. Le module est également exporté sous `ZvectorDB.Distributed`.
+
+Ces primitives ne constituent pas à elles seules un cluster opérationnel : l’application hôte doit fournir le transport entre nœuds, la persistance du terme et des votes, les retries/idempotence du WAL et un protocole de consensus complet avant de confirmer les écritures. Le rééquilibrage retourne les plages à déplacer; il ne copie pas les données automatiquement.
+
 Base de données vectorielle expérimentale et moteur de recherche textuelle écrit en Zig 0.16.
 
 ## Architecture actuelle
