@@ -88,7 +88,8 @@ pub const Manager = struct {
             error.FileNotFound => {},
             else => return err,
         };
-        for (.{ ".CURRENT", ".snapshot.0", ".snapshot.1" }) |suffix| {
+        const suffixes = [_][]const u8{ ".CURRENT", ".snapshot.0", ".snapshot.1" };
+        for (suffixes) |suffix| {
             const path = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ paths.database, suffix });
             defer self.allocator.free(path);
             std.Io.Dir.cwd().deleteFile(self.io, path) catch |err| switch (err) {
@@ -202,7 +203,8 @@ fn deleteCollectionFiles(io: std.Io, allocator: std.mem.Allocator, name: []const
     std.Io.Dir.cwd().deleteFile(io, paths.database) catch {};
     std.Io.Dir.cwd().deleteFile(io, paths.hnsw) catch {};
     std.Io.Dir.cwd().deleteFile(io, wal_path) catch {};
-    for (.{ ".CURRENT", ".snapshot.0", ".snapshot.1" }) |suffix| {
+    const suffixes = [_][]const u8{ ".CURRENT", ".snapshot.0", ".snapshot.1" };
+    for (suffixes) |suffix| {
         const path = std.fmt.allocPrint(allocator, "{s}{s}", .{ paths.database, suffix }) catch continue;
         defer allocator.free(path);
         std.Io.Dir.cwd().deleteFile(io, path) catch {};
