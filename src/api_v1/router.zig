@@ -1,4 +1,5 @@
 const std = @import("std");
+const Engine = @import("../engine.zig").Engine;
 const Manager = @import("collection_manager.zig").Manager;
 const collections = @import("collections.zig");
 const documents = @import("documents.zig");
@@ -51,6 +52,38 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
         }
     }
     if (std.mem.eql(u8, resource, "search") and std.mem.eql(u8, request.method, "POST")) {
+        var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("shards")) |shards_value| {
+                if (shards_value != .array or shards_value.array.items.len == 0 or shards_value.array.items.len >= search.ShardLimit)
+                    return response(allocator, 400, "{\"error\":\"invalid_shards\"}");
+                const max_count = shards_value.array.items.len + 1;
+                const engines = try allocator.alloc(*Engine, max_count);
+                defer allocator.free(engines);
+                const names = try allocator.alloc([]const u8, max_count);
+                defer allocator.free(names);
+                engines[0] = engine;
+                names[0] = collection_name;
+                var count: usize = 1;
+                for (shards_value.array.items) |shard_value| {
+                    if (shard_value != .string or shard_value.string.len == 0)
+                        return response(allocator, 400, "{\"error\":\"invalid_shards\"}");
+                    const shard_name = shard_value.string;
+                    var duplicate = false;
+                    for (names[0..count]) |existing| {
+                        if (std.mem.eql(u8, existing, shard_name)) duplicate = true;
+                    }
+                    if (duplicate) continue;
+                    const shard_engine = manager.get(shard_name) orelse return response(allocator, 404, "{\"error\":\"shard_not_found\"}");
+                    engines[count] = shard_engine;
+                    names[count] = shard_name;
+                    count += 1;
+                }
+                const result = search.executeSharded(allocator, engines[0..count], names[0..count], request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
+                return .{ .status = if (result == null) 400 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"query_required\"}") };
+            }
+        }
         const result = search.execute(allocator, engine, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
         return .{ .status = if (result == null) 400 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"query_required\"}") };
     }

@@ -198,6 +198,8 @@ Ancienne mesure observée sous Windows avec le même protocole de recherche mais
 
 ## API HTTP v1
 
+La recherche BM25 accepte aussi un tableau facultatif `shards` : `{"query":"zig","shards":["articles_1","articles_2"]}`. La collection dans l’URL et celles du tableau sont interrogées, puis leurs meilleurs résultats sont fusionnés; chaque résultat inclut `shard` et son `id` local. Les noms doivent désigner des collections existantes dans le même processus; jusqu’à 64 collections sont interrogées. Les requêtes sans `shards` gardent le format de réponse local. Cela fournit le routage multi-shards dans le serveur actuel, mais ne contacte pas encore des processus distants.
+
 Le serveur HTTP expose le moteur sur `127.0.0.1` (port `8080` par défaut). Lancez-le avec:
 
 ```sh
