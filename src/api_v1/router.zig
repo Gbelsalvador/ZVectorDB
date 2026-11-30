@@ -6,10 +6,12 @@ const documents = @import("documents.zig");
 const search = @import("search.zig");
 const json = @import("json.zig");
 
-pub const Request = struct { method: []const u8, path: []const u8, body: []const u8 = "" };
+pub const Request = struct { method: []const u8, path: []const u8, body: []const u8 = "", internal_peer: bool = false };
 pub const Response = struct { status: u16, body: []u8 };
 
 pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, request: Request) !Response {
+    if (std.mem.eql(u8, request.path, "/api/v1/health") and std.mem.eql(u8, request.method, "GET"))
+        return response(allocator, 200, "{\"status\":\"ok\"}");
     if (std.mem.eql(u8, request.path, "/api/v1/collections")) {
         if (std.mem.eql(u8, request.method, "GET")) return .{ .status = 200, .body = try collections.list(manager) };
         if (std.mem.eql(u8, request.method, "POST")) {
@@ -54,6 +56,10 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
     if (std.mem.eql(u8, resource, "search") and std.mem.eql(u8, request.method, "POST")) {
         var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
         defer parsed.deinit();
+        if (request.internal_peer) {
+            const result = search.execute(allocator, engine, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
+            return .{ .status = if (result == null) 400 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"query_required\"}") };
+        }
         var requested = std.ArrayList([]const u8).empty;
         defer requested.deinit(allocator);
         var explicit_shards = false;
@@ -70,7 +76,8 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
             }
         }
         if (!explicit_shards) try requested.appendSlice(allocator, manager.configuredSearchShards());
-        if (requested.items.len != 0) {
+        const peers = manager.configuredSearchPeers();
+        if (requested.items.len != 0 or peers.len != 0) {
             const engines = try allocator.alloc(*Engine, requested.items.len + 1);
             defer allocator.free(engines);
             const names = try allocator.alloc([]const u8, requested.items.len + 1);
@@ -89,7 +96,7 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
                 names[count] = shard_name;
                 count += 1;
             }
-            const result = search.executeSharded(allocator, engines[0..count], names[0..count], request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");
+            const result = search.executeCluster(allocator, io, engines[0..count], names[0..count], peers, manager.cluster_token, request.body) catch return response(allocator, 503, "{\"error\":\"shard_unavailable\"}");
             return .{ .status = if (result == null) 400 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"query_required\"}") };
         }
         const result = search.execute(allocator, engine, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_search_request\"}");

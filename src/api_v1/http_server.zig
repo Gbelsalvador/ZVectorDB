@@ -100,15 +100,15 @@ pub fn connectionCounters() ConnectionCounters {
     return pool.counters();
 }
 
-pub fn serve(io: std.Io, allocator: std.mem.Allocator, manager: *Manager, port: u16) !void {
-    const address = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return error.InvalidAddress;
+pub fn serve(io: std.Io, allocator: std.mem.Allocator, manager: *Manager, bind_address: []const u8, port: u16) !void {
+    const address = std.Io.net.IpAddress.parse(bind_address, port) catch return error.InvalidAddress;
     var server = try address.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const pool = try allocator.create(ThreadPool);
     pool.* = .{ .io = io, .allocator = allocator, .manager = manager };
     try pool.start();
     @atomicStore(usize, &active_pool_address, @intFromPtr(pool), .release);
-    std.debug.print("API v1 en écoute sur http://127.0.0.1:{d}/api/v1\n", .{port});
+    std.debug.print("API v1 en écoute sur http://{s}:{d}/api/v1\n", .{ bind_address, port });
     while (true) {
         const stream = try server.accept(io);
         pool.enqueue(stream) catch |err| {
@@ -146,6 +146,14 @@ fn handleConnection(io: std.Io, allocator: std.mem.Allocator, manager: *Manager,
         }
         try headers.writer.writeAll("\n");
     }
+    if (manager.cluster_token) |token| {
+        if (!hasBearerToken(headers.written(), token)) {
+            const unauthorized = try allocator.dupe(u8, "{\"error\":\"unauthorized\"}");
+            defer allocator.free(unauthorized);
+            try writeResponse(io, allocator, stream, .{ .status = 401, .body = unauthorized });
+            return;
+        }
+    }
     if (content_length > max_body_bytes) return error.BodyTooLarge;
     if (!limiter.allow(io)) {
         const too_many = try allocator.dupe(u8, "{\"error\":\"rate_limit_exceeded\"}");
@@ -161,9 +169,32 @@ fn handleConnection(io: std.Io, allocator: std.mem.Allocator, manager: *Manager,
     const body = try allocator.alloc(u8, content_length);
     defer allocator.free(body);
     if (content_length != 0) try reader.interface.readSliceAll(body);
-    const result = try router.route(allocator, manager, io, .{ .method = method, .path = path, .body = body });
+    const result = try router.route(allocator, manager, io, .{ .method = method, .path = path, .body = body, .internal_peer = hasHeaderValue(headers.written(), "X-ZvectorDB-Internal:", "peer") });
     defer allocator.free(result.body);
     try writeResponse(io, allocator, stream, result);
+}
+
+fn hasBearerToken(header_bytes: []const u8, token: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, header_bytes, '\n');
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len < "Authorization:".len or !std.ascii.eqlIgnoreCase(line[0.."Authorization:".len], "Authorization:")) continue;
+        const value = std.mem.trim(u8, line["Authorization:".len..], " \r\t");
+        const prefix = "Bearer ";
+        if (!std.mem.startsWith(u8, value, prefix)) return false;
+        return std.mem.eql(u8, value[prefix.len..], token);
+    }
+    return false;
+}
+
+fn hasHeaderValue(header_bytes: []const u8, name: []const u8, expected: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, header_bytes, '\n');
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len < name.len or !std.ascii.eqlIgnoreCase(line[0..name.len], name)) continue;
+        return std.mem.eql(u8, std.mem.trim(u8, line[name.len..], " \r\t"), expected);
+    }
+    return false;
 }
 
 fn writeResponse(io: std.Io, allocator: std.mem.Allocator, stream: std.Io.net.Stream, result: router.Response) !void {
@@ -171,6 +202,8 @@ fn writeResponse(io: std.Io, allocator: std.mem.Allocator, stream: std.Io.net.St
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        503 => "Service Unavailable",
         404 => "Not Found",
         405 => "Method Not Allowed",
         429 => "Too Many Requests",

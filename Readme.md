@@ -200,7 +200,9 @@ Ancienne mesure observée sous Windows avec le même protocole de recherche mais
 
 La recherche BM25 accepte aussi un tableau facultatif `shards` : `{"query":"zig","shards":["articles_1","articles_2"]}`. La collection dans l’URL et celles du tableau sont interrogées, puis leurs meilleurs résultats sont fusionnés; chaque résultat inclut `shard` et son `id` local. Les noms doivent désigner des collections existantes dans le même processus; jusqu’à 64 collections sont interrogées. Les requêtes sans `shards` gardent le format de réponse local. Cela fournit le routage multi-shards dans le serveur actuel, mais ne contacte pas encore des processus distants.
 
-Pour configurer des shards par défaut au démarrage, passez leurs noms après le port : `zig build run -- server 8080 --shards articles_1,articles_2`. Chaque recherche de collection interroge alors cette collection et les shards configurés. Le champ JSON `shards`, lorsqu’il est présent, remplace cette configuration pour cette requête.
+Pour configurer des shards locaux par défaut au démarrage, passez leurs noms après le port : `zig build run -- server 8080 --shards articles_1,articles_2`. Chaque recherche de collection interroge alors cette collection et les shards configurés. Le champ JSON `shards`, lorsqu’il est présent, remplace cette configuration pour cette requête.
+
+La recherche peut aussi interroger des processus HTTP pairs. Exemple sur deux serveurs : démarrez le nœud distant avec `zig build run -- server 8081 --bind 0.0.0.0 --cluster-token RemplacerParUnSecretLong`, puis démarrez le nœud coordinateur avec `zig build run -- server 8080 --cluster-token RemplacerParUnSecretLong --peers articles_remote=http://10.0.0.2:8081/api/v1/collections/articles/search`. Remplacez cette valeur par le même secret aléatoire d’au moins 16 caractères sur chaque nœud. Les pairs doivent exposer une collection de même contenu logique et un endpoint de recherche compatible; le coordinateur fusionne leurs dix meilleurs résultats avec les siens par rang RRF. Les pairs sont contactés en HTTP avec le jeton Bearer et un délai de connexion de deux secondes. Le jeton protège toutes les requêtes du serveur lorsqu’il est configuré, et un jeton est obligatoire si le listener n’est pas lié à loopback. Les adresses de pairs doivent être des IPv4/IPv6 littérales (pas de résolution DNS); les IPv6 sont écrites entre crochets dans l’URL. `GET /api/v1/health` expose l’état du processus. TLS, la réplication des mutations et le consensus durable ne sont pas encore implémentés.
 
 Le serveur HTTP expose le moteur sur `127.0.0.1` (port `8080` par défaut). Lancez-le avec:
 
@@ -222,5 +224,6 @@ Routes disponibles:
 | `PUT` | `/api/v1/collections/{name}/documents/{id}` | Remplacer son contenu |
 | `DELETE` | `/api/v1/collections/{name}/documents/{id}` | Supprimer le document |
 | `POST` | `/api/v1/collections/{name}/search` | Recherche BM25 avec `{"query":"..."}` |
+| `GET` | `/api/v1/health` | Santé du processus HTTP |
 
 Les collections sont enregistrées dans `zvectordb.collections`. La collection `default` continue d’utiliser `zvectordb.db` et `zvectordb.hnsw`; les autres collections ont leurs propres fichiers `zvectordb.collection.{name}.db` et `.hnsw`. L’API écoute uniquement sur l’interface locale et accepte les requêtes HTTP/1.1 avec un corps JSON limité à 1 Mio.

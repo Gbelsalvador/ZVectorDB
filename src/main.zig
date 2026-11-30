@@ -61,19 +61,34 @@ pub fn main(init: std.process.Init) !void {
             8080;
         var manager = try ApiV1.CollectionManager.init(allocator, init.io);
         defer manager.deinit();
-        if (command_index + 2 < args.len) {
-            if (!std.mem.eql(u8, args[command_index + 2], "--shards") or command_index + 3 >= args.len)
-                return error.InvalidServerOption;
-            var shard_names = std.ArrayList([]const u8).empty;
-            defer shard_names.deinit(allocator);
-            var names = std.mem.splitScalar(u8, args[command_index + 3], ',');
-            while (names.next()) |name| {
-                if (name.len == 0) return error.InvalidServerOption;
-                try shard_names.append(allocator, name);
+        var bind_address: []const u8 = "127.0.0.1";
+        var option_index = command_index + 2;
+        while (option_index < args.len) : (option_index += 2) {
+            if (option_index + 1 >= args.len) return error.InvalidServerOption;
+            const option = args[option_index];
+            var values = std.mem.splitScalar(u8, args[option_index + 1], ',');
+            var items = std.ArrayList([]const u8).empty;
+            defer items.deinit(allocator);
+            while (values.next()) |item| {
+                if (item.len == 0) return error.InvalidServerOption;
+                try items.append(allocator, item);
             }
-            try manager.configureSearchShards(shard_names.items);
+            if (std.mem.eql(u8, option, "--shards")) {
+                try manager.configureSearchShards(items.items);
+            } else if (std.mem.eql(u8, option, "--peers")) {
+                try manager.configureSearchPeers(items.items);
+            } else if (std.mem.eql(u8, option, "--bind") and items.items.len == 1) {
+                bind_address = items.items[0];
+            } else if (std.mem.eql(u8, option, "--cluster-token") and items.items.len == 1) {
+                try manager.setClusterToken(items.items[0]);
+            } else {
+                return error.InvalidServerOption;
+            }
         }
-        try ApiV1.HttpServer.serve(init.io, allocator, &manager, port);
+        if (manager.configuredSearchPeers().len != 0 and manager.cluster_token == null) return error.ClusterTokenRequired;
+        if (!std.mem.eql(u8, bind_address, "127.0.0.1") and !std.mem.eql(u8, bind_address, "::1") and manager.cluster_token == null)
+            return error.ClusterTokenRequired;
+        try ApiV1.HttpServer.serve(init.io, allocator, &manager, bind_address, port);
         return;
     }
     var engine = Engine.init(allocator);

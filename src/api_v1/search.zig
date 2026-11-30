@@ -6,6 +6,8 @@ const Distributed = @import("../distributed.zig");
 pub const ShardLimit = 64;
 pub const ResultLimit = 10;
 
+const MergedHit = struct { shard: []const u8, id: u64, score: f64, content: []u8 };
+
 pub fn execute(allocator: std.mem.Allocator, engine: *Engine, body: []const u8) !?[]u8 {
     var parsed = try json.parse(allocator, body);
     defer parsed.deinit();
@@ -72,4 +74,147 @@ pub fn executeSharded(allocator: std.mem.Allocator, engines: []const *Engine, sh
     }
     try output.writer.writeAll("]}");
     return try output.toOwnedSlice();
+}
+
+/// Search local collections and HTTP peers. Peer syntax is `name=http://ip:port/path`.
+pub fn executeCluster(allocator: std.mem.Allocator, io: std.Io, engines: []const *Engine, shard_names: []const []const u8, peers: []const []const u8, cluster_token: ?[]const u8, body: []const u8) !?[]u8 {
+    if (engines.len != shard_names.len or engines.len + peers.len > ShardLimit) return error.InvalidShardConfiguration;
+    if (peers.len != 0 and cluster_token == null) return error.ClusterTokenRequired;
+    var parsed = try json.parse(allocator, body);
+    defer parsed.deinit();
+    const query = json.stringField(parsed.value, "query") orelse return null;
+    var hits = std.ArrayList(MergedHit).empty;
+    defer {
+        for (hits.items) |hit| allocator.free(hit.content);
+        hits.deinit(allocator);
+    }
+    for (engines, 0..) |engine, index| {
+        const results = try engine.searchText(query);
+        defer allocator.free(results);
+        for (results[0..@min(results.len, ResultLimit)], 0..) |result, rank| {
+            const content = (try engine.documentContentDup(result.document_id)) orelse try allocator.dupe(u8, "");
+            const rank_score = 1.0 / @as(f64, @floatFromInt(60 + rank + 1));
+            hits.append(allocator, .{ .shard = shard_names[index], .id = result.document_id, .score = rank_score, .content = content }) catch |err| {
+                allocator.free(content);
+                return err;
+            };
+        }
+    }
+    for (peers) |spec| {
+        const separator = std.mem.indexOfScalar(u8, spec, '=') orelse return error.InvalidPeer;
+        if (separator == 0) return error.InvalidPeer;
+        const peer_name = spec[0..separator];
+        const response_body = try requestPeer(allocator, io, spec[separator + 1 ..], cluster_token, body);
+        defer allocator.free(response_body);
+        var peer_json = try json.parse(allocator, response_body);
+        defer peer_json.deinit();
+        if (peer_json.value != .object) return error.InvalidPeerResponse;
+        const results_value = peer_json.value.object.get("results") orelse return error.InvalidPeerResponse;
+        if (results_value != .array) return error.InvalidPeerResponse;
+        for (results_value.array.items[0..@min(results_value.array.items.len, ResultLimit)], 0..) |value, rank| {
+            if (value != .object) return error.InvalidPeerResponse;
+            const id_value = value.object.get("id") orelse return error.InvalidPeerResponse;
+            const score_value = value.object.get("score") orelse return error.InvalidPeerResponse;
+            const content_value = value.object.get("content") orelse return error.InvalidPeerResponse;
+            const id: u64 = switch (id_value) {
+                .integer => |number| if (number < 0) return error.InvalidPeerResponse else @intCast(number),
+                else => return error.InvalidPeerResponse,
+            };
+            switch (score_value) {
+                .float, .integer => {},
+                else => return error.InvalidPeerResponse,
+            }
+            if (content_value != .string) return error.InvalidPeerResponse;
+            const content = try allocator.dupe(u8, content_value.string);
+            const rank_score = 1.0 / @as(f64, @floatFromInt(60 + rank + 1));
+            hits.append(allocator, .{ .shard = peer_name, .id = id, .score = rank_score, .content = content }) catch |err| {
+                allocator.free(content);
+                return err;
+            };
+        }
+    }
+    std.mem.sort(MergedHit, hits.items, {}, lessThanMerged);
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    errdefer output.deinit();
+    try output.writer.writeAll("{\"results\":[");
+    var written: usize = 0;
+    for (hits.items, 0..) |hit, hit_index| {
+        var duplicate = false;
+        for (hits.items[0..hit_index]) |previous| {
+            if (previous.id == hit.id and std.mem.eql(u8, previous.shard, hit.shard)) duplicate = true;
+        }
+        if (duplicate) continue;
+        if (written == ResultLimit) break;
+        if (written != 0) try output.writer.writeAll(",");
+        const encoded_shard = try json.jsonString(allocator, hit.shard);
+        defer allocator.free(encoded_shard);
+        const encoded_content = try json.jsonString(allocator, hit.content);
+        defer allocator.free(encoded_content);
+        try output.writer.print("{{\"shard\":{s},\"id\":{d},\"score\":{d},\"content\":{s}}}", .{ encoded_shard, hit.id, hit.score, encoded_content });
+        written += 1;
+    }
+    try output.writer.writeAll("]}");
+    return try output.toOwnedSlice();
+}
+
+fn lessThanMerged(_: void, a: MergedHit, b: MergedHit) bool {
+    if (a.score != b.score) return a.score > b.score;
+    if (!std.mem.eql(u8, a.shard, b.shard)) return std.mem.lessThan(u8, a.shard, b.shard);
+    return a.id < b.id;
+}
+
+fn requestPeer(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cluster_token: ?[]const u8, body: []const u8) ![]u8 {
+    const scheme = "http://";
+    if (!std.mem.startsWith(u8, url, scheme)) return error.UnsupportedPeerScheme;
+    const rest = url[scheme.len..];
+    const path_start = std.mem.indexOfScalar(u8, rest, '/') orelse return error.InvalidPeer;
+    const authority = rest[0..path_start];
+    const host_port = if (authority.len != 0 and authority[0] == '[') blk: {
+        const bracket = std.mem.indexOfScalar(u8, authority, ']') orelse return error.InvalidPeer;
+        if (bracket + 1 >= authority.len or authority[bracket + 1] != ':') return error.InvalidPeer;
+        break :blk .{ authority[1..bracket], authority[bracket + 2 ..] };
+    } else blk: {
+        const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return error.InvalidPeer;
+        break :blk .{ authority[0..colon], authority[colon + 1 ..] };
+    };
+    const host = host_port[0];
+    const port = try std.fmt.parseInt(u16, host_port[1], 10);
+    const address = try std.Io.net.IpAddress.parse(host, port);
+    const stream = try address.connect(io, .{ .mode = .stream, .timeout = .{ .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = 2_000_000_000 } } } });
+    defer stream.close(io);
+    var write_buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try writer.interface.print("POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n", .{ rest[path_start..], authority, body.len });
+    if (cluster_token) |token| try writer.interface.print("Authorization: Bearer {s}\r\n", .{token});
+    try writer.interface.writeAll("X-ZvectorDB-Internal: peer\r\nConnection: close\r\n\r\n");
+    try writer.interface.writeAll(body);
+    try writer.interface.flush();
+    var read_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    var response = std.ArrayList(u8).empty;
+    errdefer response.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const amount = reader.interface.readSliceShort(&chunk) catch break;
+        if (amount == 0) break;
+        try response.appendSlice(allocator, chunk[0..amount]);
+        if (response.items.len > 1024 * 1024 + 16 * 1024) return error.PeerResponseTooLarge;
+    }
+    const header_end = std.mem.indexOf(u8, response.items, "\r\n\r\n") orelse return error.InvalidPeerResponse;
+    const first_line_end = std.mem.indexOf(u8, response.items[0..header_end], "\r\n") orelse return error.InvalidPeerResponse;
+    if (!std.mem.startsWith(u8, response.items[0..first_line_end], "HTTP/1.1 200 ")) return error.PeerRequestFailed;
+    const header = response.items[0..header_end];
+    var content_length: ?usize = null;
+    var lines = std.mem.splitScalar(u8, header, '\n');
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len < "Content-Length:".len or !std.ascii.eqlIgnoreCase(line[0.."Content-Length:".len], "Content-Length:")) continue;
+        content_length = try std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \r\t"), 10);
+        break;
+    }
+    const response_body = response.items[header_end + 4 ..];
+    if (content_length == null or content_length.? != response_body.len) return error.TruncatedPeerResponse;
+    const result = try allocator.dupe(u8, response_body);
+    response.deinit(allocator);
+    return result;
 }
