@@ -363,6 +363,44 @@ pub const Engine = struct {
         self.wal_file = owned_wal;
     }
 
+    /// Return the immutable active database image for replication.
+    pub fn snapshotDup(self: *Engine, io: std.Io) ![]u8 {
+        self.index_lock.lockShared();
+        defer self.index_lock.unlockShared();
+        const path = try databaseSnapshotPath(self.allocator, self.database_file, self.snapshot_slot);
+        defer self.allocator.free(path);
+        return readWholeFile(io, self.allocator, path);
+    }
+
+    /// Install a validated full database image, then rebuild in-memory indexes.
+    pub fn installSnapshot(self: *Engine, io: std.Io, snapshot: []const u8) !void {
+        self.index_lock.lock();
+        defer self.index_lock.unlock();
+
+        const next_slot: u8 = 1 - self.snapshot_slot;
+        const path = try databaseSnapshotPath(self.allocator, self.database_file, next_slot);
+        defer self.allocator.free(path);
+        try installDatabaseSnapshot(io, self.allocator, path, snapshot);
+        var validation = try storage.readDatabase(io, self.allocator, path);
+        validation.deinit(self.allocator);
+
+        const pointer_path = try std.fmt.allocPrint(self.allocator, "{s}.CURRENT", .{self.database_file});
+        defer self.allocator.free(pointer_path);
+        try truncateWal(io, self.wal_file);
+        try writeDatabasePointer(io, self.allocator, pointer_path, next_slot);
+
+        var replacement = Engine.init(self.allocator);
+        try replacement.setStoragePaths(self.database_file, self.hnsw_file);
+        replacement.open(io) catch |err| return err; // open deinitializes partial state on error
+        std.mem.swap(InvertedIndex, &self.index, &replacement.index);
+        std.mem.swap(VectorIndex, &self.vector_index, &replacement.vector_index);
+        std.mem.swap(HNSW, &self.hnsw, &replacement.hnsw);
+        std.mem.swap(std.ArrayList(Document), &self.documents, &replacement.documents);
+        std.mem.swap(bool, &self.restored, &replacement.restored);
+        std.mem.swap(u8, &self.snapshot_slot, &replacement.snapshot_slot);
+        replacement.deinit();
+    }
+
     pub fn addDocument(self: *Engine, io: anytype, content: []const u8) !AddDocumentResult {
         self.index_lock.lock();
         defer self.index_lock.unlock();

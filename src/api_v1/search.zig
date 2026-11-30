@@ -5,6 +5,7 @@ const Distributed = @import("../distributed.zig");
 
 pub const ShardLimit = 64;
 pub const ResultLimit = 10;
+pub const ReplicationResult = struct { acknowledgements: usize, peers: usize };
 
 const MergedHit = struct { shard: []const u8, id: u64, score: f64, content: []u8 };
 
@@ -164,6 +165,32 @@ fn lessThanMerged(_: void, a: MergedHit, b: MergedHit) bool {
 }
 
 fn requestPeer(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cluster_token: ?[]const u8, body: []const u8) ![]u8 {
+    return requestPeerMethod(allocator, io, url, cluster_token, body, "application/json", 200);
+}
+
+/// Push a full collection snapshot to peers configured for that same collection.
+pub fn replicateSnapshot(allocator: std.mem.Allocator, io: std.Io, peers: []const []const u8, token: ?[]const u8, collection: []const u8, snapshot: []const u8) !ReplicationResult {
+    if (token == null) return error.ClusterTokenRequired;
+    var acknowledgements: usize = 0;
+    var members: usize = 0;
+    for (peers) |spec| {
+        const separator = std.mem.indexOfScalar(u8, spec, '=') orelse continue;
+        const url = spec[separator + 1 ..];
+        const path_start = std.mem.indexOf(u8, url, "/api/v1/collections/") orelse continue;
+        const remote_tail = url[path_start + "/api/v1/collections/".len ..];
+        const remote_end = std.mem.indexOfScalar(u8, remote_tail, '/') orelse continue;
+        if (!std.mem.eql(u8, remote_tail[0..remote_end], collection)) continue;
+        members += 1;
+        const endpoint = try std.fmt.allocPrint(allocator, "{s}/api/v1/internal/snapshot/{s}", .{ url[0..path_start], collection });
+        defer allocator.free(endpoint);
+        const response_body = requestPeerMethod(allocator, io, endpoint, token, snapshot, "application/octet-stream", 200) catch continue;
+        allocator.free(response_body);
+        acknowledgements += 1;
+    }
+    return .{ .acknowledgements = acknowledgements, .peers = members };
+}
+
+fn requestPeerMethod(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cluster_token: ?[]const u8, body: []const u8, content_type: []const u8, expected_status: u16) ![]u8 {
     const scheme = "http://";
     if (!std.mem.startsWith(u8, url, scheme)) return error.UnsupportedPeerScheme;
     const rest = url[scheme.len..];
@@ -184,7 +211,7 @@ fn requestPeer(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cluste
     defer stream.close(io);
     var write_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
-    try writer.interface.print("POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n", .{ rest[path_start..], authority, body.len });
+    try writer.interface.print("POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n", .{ rest[path_start..], authority, content_type, body.len });
     if (cluster_token) |token| try writer.interface.print("Authorization: Bearer {s}\r\n", .{token});
     try writer.interface.writeAll("X-ZvectorDB-Internal: peer\r\nConnection: close\r\n\r\n");
     try writer.interface.writeAll(body);
@@ -202,7 +229,8 @@ fn requestPeer(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cluste
     }
     const header_end = std.mem.indexOf(u8, response.items, "\r\n\r\n") orelse return error.InvalidPeerResponse;
     const first_line_end = std.mem.indexOf(u8, response.items[0..header_end], "\r\n") orelse return error.InvalidPeerResponse;
-    if (!std.mem.startsWith(u8, response.items[0..first_line_end], "HTTP/1.1 200 ")) return error.PeerRequestFailed;
+    const status_line = response.items[0..first_line_end];
+    if (status_line.len < 12 or try std.fmt.parseInt(u16, status_line[9..12], 10) != expected_status) return error.PeerRequestFailed;
     const header = response.items[0..header_end];
     var content_length: ?usize = null;
     var lines = std.mem.splitScalar(u8, header, '\n');

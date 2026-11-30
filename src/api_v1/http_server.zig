@@ -4,7 +4,7 @@ const router = @import("router.zig");
 const Mutex = @import("../concurrency.zig").Mutex;
 
 const max_header_bytes = 16 * 1024;
-const max_body_bytes = 1024 * 1024;
+const max_body_bytes = 64 * 1024 * 1024;
 pub const worker_count = 100;
 const max_requests_per_minute = 1200;
 
@@ -201,6 +201,7 @@ fn writeResponse(io: std.Io, allocator: std.mem.Allocator, stream: std.Io.net.St
     const reason: []const u8 = switch (result.status) {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         503 => "Service Unavailable",
