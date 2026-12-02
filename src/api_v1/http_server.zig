@@ -2,6 +2,8 @@ const std = @import("std");
 const Manager = @import("collection_manager.zig").Manager;
 const router = @import("router.zig");
 const Mutex = @import("../concurrency.zig").Mutex;
+const raft_http = @import("raft_http.zig");
+const Distributed = @import("../distributed.zig");
 
 const max_header_bytes = 16 * 1024;
 const max_body_bytes = 64 * 1024 * 1024;
@@ -107,6 +109,10 @@ pub fn serve(io: std.Io, allocator: std.mem.Allocator, manager: *Manager, bind_a
     const pool = try allocator.create(ThreadPool);
     pool.* = .{ .io = io, .allocator = allocator, .manager = manager };
     try pool.start();
+    if (manager.raft != null) {
+        const election_thread = try std.Thread.spawn(.{}, raftElectionLoop, .{ allocator, io, manager });
+        election_thread.detach();
+    }
     @atomicStore(usize, &active_pool_address, @intFromPtr(pool), .release);
     std.debug.print("API v1 en écoute sur http://{s}:{d}/api/v1\n", .{ bind_address, port });
     while (true) {
@@ -116,6 +122,82 @@ pub fn serve(io: std.Io, allocator: std.mem.Allocator, manager: *Manager, bind_a
             std.log.warn("HTTP request could not be queued: {s}", .{@errorName(err)});
             continue;
         };
+    }
+}
+
+fn raftElectionLoop(allocator: std.mem.Allocator, io: std.Io, manager: *Manager) void {
+    var now_ms: u64 = 0;
+    while (true) {
+        std.Thread.sleep(50 * std.time.ns_per_ms);
+        now_ms +|= 50;
+        @atomicStore(u64, &manager.raft_now_ms, now_ms, .monotonic);
+        manager.raft_mutex.lock();
+        const raft = manager.raft orelse {
+            manager.raft_mutex.unlock();
+            return;
+        };
+        const request = raft.tick(now_ms) catch |err| {
+            manager.raft_mutex.unlock();
+            std.log.err("Raft election timer failed: {s}", .{@errorName(err)});
+            continue;
+        };
+        const is_leader = raft.role == .leader;
+        const current_term = raft.term;
+        const local_id = raft.id;
+        const heartbeat_due = is_leader and now_ms -| manager.raft_last_heartbeat_ms >= 200;
+        if (heartbeat_due) manager.raft_last_heartbeat_ms = now_ms;
+        manager.raft_mutex.unlock();
+        if (heartbeat_due) {
+            var heartbeat_context = raft_http.Context{ .allocator = allocator, .io = io, .peers = manager.configuredSearchPeers(), .token = manager.cluster_token };
+            var acknowledgements: usize = 1;
+            const append_transport = raft_http.appendTransport(&heartbeat_context);
+            for (0..raft.members) |peer| {
+                if (peer == local_id) continue;
+                manager.raft_mutex.lock();
+                const append_request = raft.appendRequestDup(allocator, raft.next_index[peer]) catch |err| {
+                    manager.raft_mutex.unlock();
+                    std.log.err("Could not copy Raft log for peer {d}: {s}", .{ peer, @errorName(err) });
+                    continue;
+                };
+                manager.raft_mutex.unlock();
+                const append_response = append_transport.append_entries_fn(append_transport.context, peer, append_request) catch |err| {
+                    Distributed.freeAppendRequest(allocator, append_request);
+                    std.log.warn("Raft AppendEntries to peer {d} failed: {s}", .{ peer, @errorName(err) });
+                    continue;
+                };
+                Distributed.freeAppendRequest(allocator, append_request);
+                manager.raft_mutex.lock();
+                raft.receiveAppendEntriesResponse(peer, append_response) catch |err| std.log.err("Raft commit persistence failed: {s}", .{@errorName(err)});
+                manager.raft_mutex.unlock();
+                manager.write_mutex.lock();
+                manager.raft_mutex.lock();
+                manager.applyRaftCommitted(io) catch |err| std.log.err("Could not apply committed Raft entries: {s}", .{@errorName(err)});
+                manager.raft_mutex.unlock();
+                manager.write_mutex.unlock();
+                if (append_response.success and append_response.term == current_term) acknowledgements += 1;
+            }
+            if (@import("../distributed.zig").hasQuorum(acknowledgements, raft.members)) {
+                manager.raft_mutex.lock();
+                if (raft.role == .leader and raft.term == current_term) manager.raft_last_quorum_ms = now_ms;
+                manager.raft_mutex.unlock();
+            }
+        }
+        if (request) |vote_request| {
+            if (is_leader) continue;
+            var context = raft_http.Context{ .allocator = allocator, .io = io, .peers = manager.configuredSearchPeers(), .token = manager.cluster_token };
+            const vote_transport = raft_http.transport(&context);
+            for (0..raft.members) |peer| {
+                if (peer == raft.id) continue;
+                const vote_response = vote_transport.request_vote_fn(vote_transport.context, peer, vote_request) catch |err| {
+                    std.log.warn("Raft vote request to peer {d} failed: {s}", .{ peer, @errorName(err) });
+                    continue;
+                };
+                if (vote_response.voter_id != peer) continue;
+                manager.raft_mutex.lock();
+                raft.receiveVoteResponse(vote_response) catch |err| std.log.err("Raft vote persistence failed: {s}", .{@errorName(err)});
+                manager.raft_mutex.unlock();
+            }
+        }
     }
 }
 

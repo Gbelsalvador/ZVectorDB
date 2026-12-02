@@ -2,6 +2,8 @@ const std = @import("std");
 const Engine = @import("../engine.zig").Engine;
 const constants = @import("constants.zig");
 const json = @import("json.zig");
+const distributed = @import("../distributed.zig");
+const Mutex = @import("../concurrency.zig").Mutex;
 
 const registry_path = "zvectordb.collections";
 const registry_temp_path = "zvectordb.collections.tmp";
@@ -14,6 +16,13 @@ pub const Manager = struct {
     search_shards: std.ArrayList([]const u8) = .empty,
     search_peers: std.ArrayList([]const u8) = .empty,
     cluster_token: ?[]u8 = null,
+    raft: ?*distributed.RaftElection = null,
+    raft_mutex: Mutex = .{},
+    write_mutex: Mutex = .{},
+    raft_now_ms: u64 = 0,
+    raft_last_heartbeat_ms: u64 = 0,
+    raft_last_quorum_ms: u64 = 0,
+    raft_applied_index: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !Manager {
         var manager = Manager{ .allocator = allocator, .io = io, .entries = std.StringHashMap(Entry).init(allocator) };
@@ -107,6 +116,35 @@ pub const Manager = struct {
 
     pub fn configuredSearchPeers(self: *const Manager) []const []const u8 {
         return self.search_peers.items;
+    }
+
+    pub fn attachRaft(self: *Manager, raft: *distributed.RaftElection) void {
+        self.raft_mutex.lock();
+        defer self.raft_mutex.unlock();
+        self.raft = raft;
+        self.raft_applied_index = raft.commit_index;
+    }
+
+    pub fn applyRaftCommitted(self: *Manager, io: std.Io) !void {
+        const raft = self.raft orelse return;
+        if (raft.commit_index <= self.raft_applied_index) return;
+        for (raft.entriesBetween(self.raft_applied_index + 1, raft.commit_index + 1)) |entry| {
+            const command = try distributed.decodeSnapshotCommand(entry.payload);
+            const engine = self.get(command.collection) orelse return error.RaftCollectionMissing;
+            try engine.installSnapshot(io, command.snapshot);
+            self.raft_applied_index = entry.index;
+        }
+    }
+
+    pub fn recoverRaftUncommitted(self: *Manager, io: std.Io, raft: *distributed.RaftElection) !void {
+        var index = raft.lastLogIndex();
+        while (index > raft.commit_index) : (index -= 1) {
+            const entry = raft.log.items[@intCast(index - 1)];
+            const command = try distributed.decodeSnapshotCommand(entry.payload);
+            if (command.rollback_snapshot.len == 0) return error.MissingRaftRollbackSnapshot;
+            const engine = self.get(command.collection) orelse return error.RaftCollectionMissing;
+            try engine.installSnapshot(io, command.rollback_snapshot);
+        }
     }
 
     pub fn setClusterToken(self: *Manager, token: []const u8) !void {
