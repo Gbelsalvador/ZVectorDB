@@ -170,7 +170,10 @@ pub const RaftElection = struct {
             .last_log_index = self.last_log_index,
             .last_log_term = self.last_log_term,
         };
-        if (hasQuorum(self.votes_received, self.members)) self.role = .leader;
+        if (hasQuorum(self.votes_received, self.members)) {
+            self.role = .leader;
+            self.leader_id = self.id;
+        }
         return request;
     }
 
