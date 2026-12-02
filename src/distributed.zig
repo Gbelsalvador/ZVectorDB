@@ -133,6 +133,61 @@ pub const RaftStorage = struct {
     save_fn: *const fn (*anyopaque, PersistentState) anyerror!void,
 };
 
+/// Atomic file-backed implementation of Raft's term/vote storage. Keep one
+/// file per node. Each save writes and syncs a temporary file before rename.
+pub const FileRaftStorage = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+
+    pub fn adapter(self: *FileRaftStorage) RaftStorage {
+        return .{ .context = self, .load_fn = loadCallback, .save_fn = saveCallback };
+    }
+
+    fn loadCallback(context: *anyopaque) anyerror!PersistentState {
+        const self: *FileRaftStorage = @ptrCast(@alignCast(context));
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, self.allocator, .limited(64)) catch |err| switch (err) {
+            error.FileNotFound => return .{},
+            else => return err,
+        };
+        defer self.allocator.free(bytes);
+        if (bytes.len != 29 or !std.mem.eql(u8, bytes[0..8], "ZVRAFT01")) return error.InvalidRaftState;
+        if (std.mem.readInt(u32, bytes[25..29], .little) != std.hash.Crc32.hash(bytes[0..25])) return error.InvalidRaftState;
+        const term = std.mem.readInt(u64, bytes[8..16], .little);
+        const has_vote = bytes[16];
+        if (has_vote > 1) return error.InvalidRaftState;
+        const vote_id = std.mem.readInt(u64, bytes[17..25], .little);
+        if (has_vote == 0 and vote_id != 0) return error.InvalidRaftState;
+        if (has_vote == 1 and vote_id > std.math.maxInt(usize)) return error.InvalidRaftState;
+        return .{ .term = term, .voted_for = if (has_vote == 1) @intCast(vote_id) else null };
+    }
+
+    fn saveCallback(context: *anyopaque, state: PersistentState) anyerror!void {
+        const self: *FileRaftStorage = @ptrCast(@alignCast(context));
+        if (state.voted_for) |id| if (@as(u128, id) > std.math.maxInt(u64)) return error.NodeIdTooLarge;
+        const temp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{self.path});
+        defer self.allocator.free(temp_path);
+        defer std.Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
+        var bytes: [29]u8 = undefined;
+        @memcpy(bytes[0..8], "ZVRAFT01");
+        std.mem.writeInt(u64, bytes[8..16], state.term, .little);
+        bytes[16] = if (state.voted_for == null) 0 else 1;
+        std.mem.writeInt(u64, bytes[17..25], if (state.voted_for) |id| @intCast(id) else 0, .little);
+        std.mem.writeInt(u32, bytes[25..29], std.hash.Crc32.hash(bytes[0..25]), .little);
+        var file = try std.Io.Dir.cwd().createFile(self.io, temp_path, .{});
+        var opened = true;
+        defer if (opened) file.close(self.io);
+        var buffer: [64]u8 = undefined;
+        var writer = file.writer(self.io, &buffer);
+        try writer.interface.writeAll(&bytes);
+        try writer.flush();
+        try file.sync(self.io);
+        file.close(self.io);
+        opened = false;
+        try std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), self.path, self.io);
+    }
+};
+
 pub const VoteTransport = struct {
     context: *anyopaque,
     request_vote_fn: *const fn (*anyopaque, usize, VoteRequest) anyerror!VoteResponse,
