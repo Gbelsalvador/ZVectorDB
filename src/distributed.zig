@@ -123,11 +123,27 @@ pub const VoteRequest = struct {
 
 pub const VoteResponse = struct { term: u64, voter_id: usize, granted: bool };
 
+pub const PersistentState = struct { term: u64 = 0, voted_for: ?usize = null };
+
+/// Storage adapter for the Raft safety-critical state. save_fn must return
+/// only after term/vote are durable (including a flush/fsync).
+pub const RaftStorage = struct {
+    context: *anyopaque,
+    load_fn: *const fn (*anyopaque) anyerror!PersistentState,
+    save_fn: *const fn (*anyopaque, PersistentState) anyerror!void,
+};
+
+pub const VoteTransport = struct {
+    context: *anyopaque,
+    request_vote_fn: *const fn (*anyopaque, usize, VoteRequest) anyerror!VoteResponse,
+};
+
 pub const RaftElection = struct {
     allocator: std.mem.Allocator,
     id: usize,
     members: usize,
     votes_seen: []bool,
+    storage: ?RaftStorage = null,
     election_timeout_ms: u64,
     role: Role = .follower,
     term: u64 = 0,
@@ -150,13 +166,32 @@ pub const RaftElection = struct {
         self.allocator.free(self.votes_seen);
     }
 
+    /// Construct from durable state. Use this initializer in a multi-process
+    /// deployment; `init` is only suitable for simulations and volatile use.
+    pub fn initWithStorage(allocator: std.mem.Allocator, id: usize, members: usize, election_timeout_ms: u64, storage: RaftStorage) !RaftElection {
+        var self = try init(allocator, id, members, election_timeout_ms);
+        errdefer self.deinit();
+        const persisted = try storage.load_fn(storage.context);
+        if (persisted.voted_for != null and persisted.voted_for.? >= members) return error.InvalidPersistentVote;
+        self.term = persisted.term;
+        self.voted_for = persisted.voted_for;
+        self.storage = storage;
+        return self;
+    }
+
+    fn persist(self: *RaftElection, term: u64, voted_for: ?usize) !void {
+        if (self.storage) |storage| try storage.save_fn(storage.context, .{ .term = term, .voted_for = voted_for });
+    }
+
     /// Start a campaign when the election deadline expires. The caller sends
     /// the request to peers and feeds their responses to `receiveVoteResponse`.
     pub fn tick(self: *RaftElection, now_ms: u64) !?VoteRequest {
         if (self.role == .leader or now_ms < self.last_contact_ms or
             now_ms - self.last_contact_ms < self.election_timeout_ms) return null;
         if (self.term == std.math.maxInt(u64)) return error.TermExhausted;
-        self.term += 1;
+        const next_term = self.term + 1;
+        try self.persist(next_term, self.id);
+        self.term = next_term;
         self.role = .candidate;
         self.voted_for = self.id;
         self.leader_id = null;
@@ -179,8 +214,11 @@ pub const RaftElection = struct {
 
     /// Grant at most one vote per term, and only to a candidate whose log is
     /// at least as up to date as this node's log, as Raft requires.
-    pub fn receiveVoteRequest(self: *RaftElection, request: VoteRequest, now_ms: u64) VoteResponse {
-        if (request.term > self.term) self.becomeFollower(request.term);
+    pub fn receiveVoteRequest(self: *RaftElection, request: VoteRequest, now_ms: u64) !VoteResponse {
+        if (request.term > self.term) {
+            try self.persist(request.term, null);
+            self.becomeFollower(request.term);
+        }
         var granted = false;
         if (request.term == self.term and request.candidate_id < self.members and
             (self.voted_for == null or self.voted_for.? == request.candidate_id))
@@ -188,6 +226,7 @@ pub const RaftElection = struct {
             const up_to_date = request.last_log_term > self.last_log_term or
                 (request.last_log_term == self.last_log_term and request.last_log_index >= self.last_log_index);
             if (up_to_date) {
+                try self.persist(self.term, request.candidate_id);
                 self.voted_for = request.candidate_id;
                 self.last_contact_ms = now_ms;
                 self.leader_id = null;
@@ -199,8 +238,9 @@ pub const RaftElection = struct {
 
     /// Count each peer once. A higher term immediately demotes this node;
     /// becoming leader requires a strict majority of the configured members.
-    pub fn receiveVoteResponse(self: *RaftElection, response: VoteResponse) void {
+    pub fn receiveVoteResponse(self: *RaftElection, response: VoteResponse) !void {
         if (response.term > self.term) {
+            try self.persist(response.term, null);
             self.becomeFollower(response.term);
             return;
         }
@@ -218,15 +258,31 @@ pub const RaftElection = struct {
 
     /// Accept a leader's AppendEntries/heartbeat term. Log replication and
     /// consistency checks are handled by the embedding server.
-    pub fn receiveLeaderContact(self: *RaftElection, term: u64, leader_id: usize, now_ms: u64) bool {
+    pub fn receiveLeaderContact(self: *RaftElection, term: u64, leader_id: usize, now_ms: u64) !bool {
         if (term < self.term or leader_id >= self.members) return false;
         if (term == self.term and self.leader_id != null and self.leader_id.? != leader_id) return false;
         if (term == self.term and self.role == .leader and leader_id != self.id) return false;
-        if (term > self.term) self.becomeFollower(term);
+        if (term > self.term) {
+            try self.persist(term, null);
+            self.becomeFollower(term);
+        }
         self.role = .follower;
         self.leader_id = leader_id;
         self.last_contact_ms = now_ms;
         return true;
+    }
+
+    /// Start an election and synchronously solicit each peer. The supplied
+    /// transport can be implemented by TCP, HTTP, or an in-process test bus.
+    /// Production transports should apply deadlines and retry policy.
+    pub fn campaign(self: *RaftElection, now_ms: u64, transport: VoteTransport) !bool {
+        const request = (try self.tick(now_ms)) orelse return self.role == .leader;
+        for (0..self.members) |peer| {
+            if (peer == self.id or self.role != .candidate) continue;
+            const response = try transport.request_vote_fn(transport.context, peer, request);
+            try self.receiveVoteResponse(response);
+        }
+        return self.role == .leader;
     }
 
     fn becomeFollower(self: *RaftElection, term: u64) void {
