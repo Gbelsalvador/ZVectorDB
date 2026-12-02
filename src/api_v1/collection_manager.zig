@@ -18,8 +18,10 @@ pub const Manager = struct {
     cluster_token: ?[]u8 = null,
     raft: ?*distributed.RaftElection = null,
     raft_mutex: Mutex = .{},
+    write_mutex: Mutex = .{},
     raft_now_ms: u64 = 0,
     raft_last_heartbeat_ms: u64 = 0,
+    raft_last_quorum_ms: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !Manager {
         var manager = Manager{ .allocator = allocator, .io = io, .entries = std.StringHashMap(Entry).init(allocator) };

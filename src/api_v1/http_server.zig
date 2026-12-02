@@ -148,10 +148,19 @@ fn raftElectionLoop(allocator: std.mem.Allocator, io: std.Io, manager: *Manager)
         manager.raft_mutex.unlock();
         if (heartbeat_due) {
             var heartbeat_context = raft_http.Context{ .allocator = allocator, .io = io, .peers = manager.configuredSearchPeers(), .token = manager.cluster_token };
+            var acknowledgements: usize = 1;
             for (0..raft.members) |peer| {
                 if (peer == local_id) continue;
-                raft_http.sendHeartbeat(&heartbeat_context, peer, current_term, local_id) catch |err|
+                raft_http.sendHeartbeat(&heartbeat_context, peer, current_term, local_id) catch |err| {
                     std.log.warn("Raft heartbeat to peer {d} failed: {s}", .{ peer, @errorName(err) });
+                    continue;
+                };
+                acknowledgements += 1;
+            }
+            if (@import("../distributed.zig").hasQuorum(acknowledgements, raft.members)) {
+                manager.raft_mutex.lock();
+                if (raft.role == .leader and raft.term == current_term) manager.raft_last_quorum_ms = now_ms;
+                manager.raft_mutex.unlock();
             }
         }
         if (request) |vote_request| {

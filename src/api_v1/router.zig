@@ -98,11 +98,16 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
     if (std.mem.eql(u8, resource, "documents")) {
         if (std.mem.eql(u8, request.method, "GET")) return .{ .status = 200, .body = try documents.list(allocator, engine) };
         if (std.mem.eql(u8, request.method, "POST")) {
+            manager.write_mutex.lock();
+            defer manager.write_mutex.unlock();
+            if (!isRaftLeader(manager)) return response(allocator, 503, "{\"error\":\"not_leader\"}");
             var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_json\"}");
             defer parsed.deinit();
             const content = json.stringField(parsed.value, "content") orelse return response(allocator, 400, "{\"error\":\"content_required\"}");
+            const rollback = try captureRollbackSnapshot(manager, engine, io);
+            defer if (rollback) |snapshot| allocator.free(snapshot);
             const result = try documents.create(allocator, engine, io, content);
-            return replicateWrite(allocator, manager, io, collection_name, engine, 201, result);
+            return replicateWrite(allocator, manager, io, collection_name, engine, 201, result, rollback);
         }
     }
     if (std.mem.eql(u8, resource, "search") and std.mem.eql(u8, request.method, "POST")) {
@@ -163,30 +168,64 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
             return .{ .status = if (result == null) 404 else 200, .body = result orelse try allocator.dupe(u8, "{\"error\":\"document_not_found\"}") };
         }
         if (std.mem.eql(u8, request.method, "PUT")) {
+            manager.write_mutex.lock();
+            defer manager.write_mutex.unlock();
+            if (!isRaftLeader(manager)) return response(allocator, 503, "{\"error\":\"not_leader\"}");
             var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_json\"}");
             defer parsed.deinit();
             const content = json.stringField(parsed.value, "content") orelse return response(allocator, 400, "{\"error\":\"content_required\"}");
+            const rollback = try captureRollbackSnapshot(manager, engine, io);
+            defer if (rollback) |snapshot| allocator.free(snapshot);
             const result = try documents.update(allocator, engine, io, id, content);
             if (result == null) return response(allocator, 404, "{\"error\":\"document_not_found\"}");
-            return replicateWrite(allocator, manager, io, collection_name, engine, 200, result.?);
+            return replicateWrite(allocator, manager, io, collection_name, engine, 200, result.?, rollback);
         }
         if (std.mem.eql(u8, request.method, "DELETE")) {
+            manager.write_mutex.lock();
+            defer manager.write_mutex.unlock();
+            if (!isRaftLeader(manager)) return response(allocator, 503, "{\"error\":\"not_leader\"}");
+            const rollback = try captureRollbackSnapshot(manager, engine, io);
+            defer if (rollback) |snapshot| allocator.free(snapshot);
             const deleted = try documents.delete(engine, io, id);
             if (!deleted) return response(allocator, 404, "{\"error\":\"document_not_found\"}");
-            return replicateWrite(allocator, manager, io, collection_name, engine, 200, try allocator.dupe(u8, "{\"deleted\":true}"));
+            return replicateWrite(allocator, manager, io, collection_name, engine, 200, try allocator.dupe(u8, "{\"deleted\":true}"), rollback);
         }
     }
     return response(allocator, 405, "{\"error\":\"method_not_allowed\"}");
 }
 
-fn replicateWrite(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, collection: []const u8, engine: *Engine, status: u16, body: []u8) !Response {
+fn isRaftLeader(manager: *Manager) bool {
+    manager.raft_mutex.lock();
+    defer manager.raft_mutex.unlock();
+    const raft = manager.raft orelse return true;
+    const now_ms = @atomicLoad(u64, &manager.raft_now_ms, .monotonic);
+    const recently_quorate = now_ms -| manager.raft_last_quorum_ms <= 300;
+    return raft.role == .leader and raft.leader_id == raft.id and recently_quorate;
+}
+
+fn captureRollbackSnapshot(manager: *Manager, engine: *Engine, io: std.Io) !?[]u8 {
+    if (manager.raft == null) return null;
+    return try engine.snapshotDup(io);
+}
+
+fn replicateWrite(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, collection: []const u8, engine: *Engine, status: u16, body: []u8, rollback: ?[]const u8) !Response {
     errdefer allocator.free(body);
     const peers = manager.configuredSearchPeers();
     if (peers.len == 0) return .{ .status = status, .body = body };
-    const snapshot = engine.snapshotDup(io) catch return replicationPending(allocator, body, peers.len, 1);
+    const snapshot = engine.snapshotDup(io) catch {
+        if (rollback) |prior| engine.installSnapshot(io, prior) catch {};
+        if (manager.raft != null) return response(allocator, 503, "{\"error\":\"write_uncommitted\"}");
+        return replicationPending(allocator, body, peers.len, 1);
+    };
     defer allocator.free(snapshot);
-    const result = search.replicateSnapshot(allocator, io, peers, manager.cluster_token, collection, snapshot) catch return replicationPending(allocator, body, peers.len, 1);
+    const result = search.replicateSnapshot(allocator, io, peers, manager.cluster_token, collection, snapshot) catch {
+        if (rollback) |prior| engine.installSnapshot(io, prior) catch {};
+        if (manager.raft != null) return response(allocator, 503, "{\"error\":\"write_uncommitted\"}");
+        return replicationPending(allocator, body, peers.len, 1);
+    };
     if (distributed.hasQuorum(result.acknowledgements + 1, result.peers + 1)) return .{ .status = status, .body = body };
+    if (rollback) |prior| engine.installSnapshot(io, prior) catch {};
+    if (manager.raft != null) return response(allocator, 503, "{\"error\":\"write_uncommitted\"}");
     return replicationPending(allocator, body, result.peers, result.acknowledgements + 1);
 }
 
