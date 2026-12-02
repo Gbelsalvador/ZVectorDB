@@ -10,6 +10,7 @@ const TrainingDataset = @import("training_dataset.zig").TrainingDataset;
 const NegativeSampler = @import("negative_sampler.zig").NegativeSampler;
 const Word2vec = @import("word2vec.zig").Word2vec;
 const ApiV1 = @import("api_v1/root.zig");
+const Distributed = @import("distributed.zig");
 
 extern "kernel32" fn SetConsoleOutputCP(code_page: u32) callconv(.winapi) i32;
 extern "kernel32" fn SetConsoleCP(code_page: u32) callconv(.winapi) i32;
@@ -62,6 +63,8 @@ pub fn main(init: std.process.Init) !void {
         var manager = try ApiV1.CollectionManager.init(allocator, init.io);
         defer manager.deinit();
         var bind_address: []const u8 = "127.0.0.1";
+        var raft_id: ?usize = null;
+        var raft_state_path: ?[]const u8 = null;
         var option_index = command_index + 2;
         while (option_index < args.len) : (option_index += 2) {
             if (option_index + 1 >= args.len) return error.InvalidServerOption;
@@ -81,11 +84,37 @@ pub fn main(init: std.process.Init) !void {
                 bind_address = items.items[0];
             } else if (std.mem.eql(u8, option, "--cluster-token") and items.items.len == 1) {
                 try manager.setClusterToken(items.items[0]);
+            } else if (std.mem.eql(u8, option, "--raft-id") and items.items.len == 1) {
+                raft_id = try std.fmt.parseInt(usize, items.items[0], 10);
+            } else if (std.mem.eql(u8, option, "--raft-state") and items.items.len == 1) {
+                raft_state_path = items.items[0];
             } else {
                 return error.InvalidServerOption;
             }
         }
         if (manager.configuredSearchPeers().len != 0 and manager.cluster_token == null) return error.ClusterTokenRequired;
+        if (raft_id) |node_id| {
+            const peers = manager.configuredSearchPeers();
+            if (manager.cluster_token == null or peers.len == 0) return error.RaftConfigurationRequired;
+            const members = peers.len + 1;
+            if (node_id >= members) return error.InvalidRaftNodeId;
+            const seen = try allocator.alloc(bool, members);
+            defer allocator.free(seen);
+            @memset(seen, false);
+            seen[node_id] = true;
+            for (peers) |spec| {
+                const separator = std.mem.indexOfScalar(u8, spec, '=') orelse return error.InvalidSearchPeer;
+                const peer_id = try std.fmt.parseInt(usize, spec[0..separator], 10);
+                if (peer_id >= members or seen[peer_id]) return error.InvalidRaftPeerIds;
+                seen[peer_id] = true;
+            }
+            for (seen) |present| if (!present) return error.InvalidRaftPeerIds;
+            const state_path = raft_state_path orelse try std.fmt.allocPrint(allocator, "zvectordb.raft.{d}.state", .{node_id});
+            var raft_storage = Distributed.FileRaftStorage{ .io = init.io, .allocator = allocator, .path = state_path };
+            var raft = try Distributed.RaftElection.initWithStorage(allocator, node_id, members, 700 + @as(u64, @intCast(node_id)) * 173, raft_storage.adapter());
+            defer raft.deinit();
+            manager.attachRaft(&raft);
+        }
         if (!std.mem.eql(u8, bind_address, "127.0.0.1") and !std.mem.eql(u8, bind_address, "::1") and manager.cluster_token == null)
             return error.ClusterTokenRequired;
         try ApiV1.HttpServer.serve(init.io, allocator, &manager, bind_address, port);

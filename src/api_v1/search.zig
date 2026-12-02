@@ -190,7 +190,7 @@ pub fn replicateSnapshot(allocator: std.mem.Allocator, io: std.Io, peers: []cons
     return .{ .acknowledgements = acknowledgements, .peers = members };
 }
 
-fn requestPeerMethod(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cluster_token: ?[]const u8, body: []const u8, content_type: []const u8, expected_status: u16) ![]u8 {
+pub fn requestPeerMethod(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cluster_token: ?[]const u8, body: []const u8, content_type: []const u8, expected_status: u16) ![]u8 {
     const scheme = "http://";
     if (!std.mem.startsWith(u8, url, scheme)) return error.UnsupportedPeerScheme;
     const rest = url[scheme.len..];

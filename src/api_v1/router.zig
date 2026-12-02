@@ -11,6 +11,48 @@ pub const Request = struct { method: []const u8, path: []const u8, body: []const
 pub const Response = struct { status: u16, body: []u8 };
 
 pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, request: Request) !Response {
+    if (std.mem.eql(u8, request.path, "/api/v1/internal/raft/vote")) {
+        if (!request.internal_peer or !std.mem.eql(u8, request.method, "POST")) return response(allocator, 404, "{\"error\":\"not_found\"}");
+        const raft = manager.raft orelse return response(allocator, 503, "{\"error\":\"raft_disabled\"}");
+        var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}");
+        defer parsed.deinit();
+        if (parsed.value != .object) return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}");
+        const obj = parsed.value.object;
+        const term = obj.get("term") orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}");
+        const candidate = obj.get("candidate_id") orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}");
+        const last_index = obj.get("last_log_index") orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}");
+        const last_term = obj.get("last_log_term") orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}");
+        if (term != .integer or candidate != .integer or last_index != .integer or last_term != .integer or term.integer < 0 or candidate.integer < 0 or last_index.integer < 0 or last_term.integer < 0)
+            return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}");
+        const vote_request = distributed.VoteRequest{
+            .term = std.math.cast(u64, term.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}"),
+            .candidate_id = std.math.cast(usize, candidate.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}"),
+            .last_log_index = std.math.cast(u64, last_index.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}"),
+            .last_log_term = std.math.cast(u64, last_term.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_vote_request\"}"),
+        };
+        manager.raft_mutex.lock();
+        defer manager.raft_mutex.unlock();
+        const now_ms = @atomicLoad(u64, &manager.raft_now_ms, .monotonic);
+        const result = raft.receiveVoteRequest(vote_request, now_ms) catch return response(allocator, 503, "{\"error\":\"raft_storage_failure\"}");
+        return .{ .status = 200, .body = try std.fmt.allocPrint(allocator, "{{\"term\":{d},\"voter_id\":{d},\"granted\":{s}}}", .{ result.term, result.voter_id, if (result.granted) "true" else "false" }) };
+    }
+    if (std.mem.eql(u8, request.path, "/api/v1/internal/raft/heartbeat")) {
+        if (!request.internal_peer or !std.mem.eql(u8, request.method, "POST")) return response(allocator, 404, "{\"error\":\"not_found\"}");
+        const raft = manager.raft orelse return response(allocator, 503, "{\"error\":\"raft_disabled\"}");
+        var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        defer parsed.deinit();
+        if (parsed.value != .object) return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        const term = parsed.value.object.get("term") orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        const leader = parsed.value.object.get("leader_id") orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        if (term != .integer or leader != .integer or term.integer < 0 or leader.integer < 0) return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        const current_term = std.math.cast(u64, term.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        const leader_id = std.math.cast(usize, leader.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        manager.raft_mutex.lock();
+        defer manager.raft_mutex.unlock();
+        const now_ms = @atomicLoad(u64, &manager.raft_now_ms, .monotonic);
+        const accepted = raft.receiveLeaderContact(current_term, leader_id, now_ms) catch return response(allocator, 503, "{\"error\":\"raft_storage_failure\"}");
+        return response(allocator, if (accepted) 200 else 409, if (accepted) "{\"accepted\":true}" else "{\"accepted\":false}");
+    }
     const snapshot_prefix = "/api/v1/internal/snapshot/";
     if (std.mem.startsWith(u8, request.path, snapshot_prefix)) {
         if (!request.internal_peer or !std.mem.eql(u8, request.method, "POST")) return response(allocator, 404, "{\"error\":\"not_found\"}");
