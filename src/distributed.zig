@@ -108,6 +108,134 @@ pub fn hasQuorum(acknowledgements: usize, members: usize) bool {
     return members != 0 and acknowledgements >= members / 2 + 1;
 }
 
+/// Core of Raft's leader election. The embedding server must persist `term`
+/// and `voted_for` before sending a granted vote, and must deliver the returned
+/// VoteRequest to every other member. This type deliberately does not perform
+/// network IO or persist state itself.
+pub const Role = enum { follower, candidate, leader };
+
+pub const VoteRequest = struct {
+    term: u64,
+    candidate_id: usize,
+    last_log_index: u64,
+    last_log_term: u64,
+};
+
+pub const VoteResponse = struct { term: u64, voter_id: usize, granted: bool };
+
+pub const RaftElection = struct {
+    allocator: std.mem.Allocator,
+    id: usize,
+    members: usize,
+    votes_seen: []bool,
+    election_timeout_ms: u64,
+    role: Role = .follower,
+    term: u64 = 0,
+    voted_for: ?usize = null,
+    leader_id: ?usize = null,
+    votes_received: usize = 0,
+    last_log_index: u64 = 0,
+    last_log_term: u64 = 0,
+    last_contact_ms: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, id: usize, members: usize, election_timeout_ms: u64) !RaftElection {
+        if (members == 0 or id >= members) return error.InvalidMembership;
+        if (election_timeout_ms == 0) return error.InvalidTimeout;
+        const votes_seen = try allocator.alloc(bool, members);
+        @memset(votes_seen, false);
+        return .{ .allocator = allocator, .id = id, .members = members, .votes_seen = votes_seen, .election_timeout_ms = election_timeout_ms };
+    }
+
+    pub fn deinit(self: *RaftElection) void {
+        self.allocator.free(self.votes_seen);
+    }
+
+    /// Start a campaign when the election deadline expires. The caller sends
+    /// the request to peers and feeds their responses to `receiveVoteResponse`.
+    pub fn tick(self: *RaftElection, now_ms: u64) !?VoteRequest {
+        if (self.role == .leader or now_ms < self.last_contact_ms or
+            now_ms - self.last_contact_ms < self.election_timeout_ms) return null;
+        if (self.term == std.math.maxInt(u64)) return error.TermExhausted;
+        self.term += 1;
+        self.role = .candidate;
+        self.voted_for = self.id;
+        self.leader_id = null;
+        @memset(self.votes_seen, false);
+        self.votes_seen[self.id] = true;
+        self.votes_received = 1;
+        self.last_contact_ms = now_ms;
+        const request = VoteRequest{
+            .term = self.term,
+            .candidate_id = self.id,
+            .last_log_index = self.last_log_index,
+            .last_log_term = self.last_log_term,
+        };
+        if (hasQuorum(self.votes_received, self.members)) self.role = .leader;
+        return request;
+    }
+
+    /// Grant at most one vote per term, and only to a candidate whose log is
+    /// at least as up to date as this node's log, as Raft requires.
+    pub fn receiveVoteRequest(self: *RaftElection, request: VoteRequest, now_ms: u64) VoteResponse {
+        if (request.term > self.term) self.becomeFollower(request.term);
+        var granted = false;
+        if (request.term == self.term and request.candidate_id < self.members and
+            (self.voted_for == null or self.voted_for.? == request.candidate_id))
+        {
+            const up_to_date = request.last_log_term > self.last_log_term or
+                (request.last_log_term == self.last_log_term and request.last_log_index >= self.last_log_index);
+            if (up_to_date) {
+                self.voted_for = request.candidate_id;
+                self.last_contact_ms = now_ms;
+                self.leader_id = null;
+                granted = true;
+            }
+        }
+        return .{ .term = self.term, .voter_id = self.id, .granted = granted };
+    }
+
+    /// Count each peer once. A higher term immediately demotes this node;
+    /// becoming leader requires a strict majority of the configured members.
+    pub fn receiveVoteResponse(self: *RaftElection, response: VoteResponse) void {
+        if (response.term > self.term) {
+            self.becomeFollower(response.term);
+            return;
+        }
+        if (self.role != .candidate or response.term != self.term or
+            !response.granted or response.voter_id >= self.members or response.voter_id == self.id)
+            return;
+        if (self.votes_seen[response.voter_id]) return;
+        self.votes_seen[response.voter_id] = true;
+        self.votes_received += 1;
+        if (hasQuorum(self.votes_received, self.members)) {
+            self.role = .leader;
+            self.leader_id = self.id;
+        }
+    }
+
+    /// Accept a leader's AppendEntries/heartbeat term. Log replication and
+    /// consistency checks are handled by the embedding server.
+    pub fn receiveLeaderContact(self: *RaftElection, term: u64, leader_id: usize, now_ms: u64) bool {
+        if (term < self.term or leader_id >= self.members) return false;
+        if (term == self.term and self.leader_id != null and self.leader_id.? != leader_id) return false;
+        if (term == self.term and self.role == .leader and leader_id != self.id) return false;
+        if (term > self.term) self.becomeFollower(term);
+        self.role = .follower;
+        self.leader_id = leader_id;
+        self.last_contact_ms = now_ms;
+        return true;
+    }
+
+    fn becomeFollower(self: *RaftElection, term: u64) void {
+        self.term = term;
+        self.role = .follower;
+        self.voted_for = null;
+        self.leader_id = null;
+        self.votes_received = 0;
+        @memset(self.votes_seen, false);
+    }
+};
+
 pub const WalReplicator = struct {
     context: *anyopaque,
     send_fn: *const fn (*anyopaque, []const u8, u64, []const u8) anyerror!void,
