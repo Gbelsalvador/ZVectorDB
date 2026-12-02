@@ -3,6 +3,7 @@ const Manager = @import("collection_manager.zig").Manager;
 const router = @import("router.zig");
 const Mutex = @import("../concurrency.zig").Mutex;
 const raft_http = @import("raft_http.zig");
+const Distributed = @import("../distributed.zig");
 
 const max_header_bytes = 16 * 1024;
 const max_body_bytes = 64 * 1024 * 1024;
@@ -149,13 +150,31 @@ fn raftElectionLoop(allocator: std.mem.Allocator, io: std.Io, manager: *Manager)
         if (heartbeat_due) {
             var heartbeat_context = raft_http.Context{ .allocator = allocator, .io = io, .peers = manager.configuredSearchPeers(), .token = manager.cluster_token };
             var acknowledgements: usize = 1;
+            const append_transport = raft_http.appendTransport(&heartbeat_context);
             for (0..raft.members) |peer| {
                 if (peer == local_id) continue;
-                raft_http.sendHeartbeat(&heartbeat_context, peer, current_term, local_id) catch |err| {
-                    std.log.warn("Raft heartbeat to peer {d} failed: {s}", .{ peer, @errorName(err) });
+                manager.raft_mutex.lock();
+                const append_request = raft.appendRequestDup(allocator, raft.next_index[peer]) catch |err| {
+                    manager.raft_mutex.unlock();
+                    std.log.err("Could not copy Raft log for peer {d}: {s}", .{ peer, @errorName(err) });
                     continue;
                 };
-                acknowledgements += 1;
+                manager.raft_mutex.unlock();
+                const append_response = append_transport.append_entries_fn(append_transport.context, peer, append_request) catch |err| {
+                    Distributed.freeAppendRequest(allocator, append_request);
+                    std.log.warn("Raft AppendEntries to peer {d} failed: {s}", .{ peer, @errorName(err) });
+                    continue;
+                };
+                Distributed.freeAppendRequest(allocator, append_request);
+                manager.raft_mutex.lock();
+                raft.receiveAppendEntriesResponse(peer, append_response) catch |err| std.log.err("Raft commit persistence failed: {s}", .{@errorName(err)});
+                manager.raft_mutex.unlock();
+                manager.write_mutex.lock();
+                manager.raft_mutex.lock();
+                manager.applyRaftCommitted(io) catch |err| std.log.err("Could not apply committed Raft entries: {s}", .{@errorName(err)});
+                manager.raft_mutex.unlock();
+                manager.write_mutex.unlock();
+                if (append_response.success and append_response.term == current_term) acknowledgements += 1;
             }
             if (@import("../distributed.zig").hasQuorum(acknowledgements, raft.members)) {
                 manager.raft_mutex.lock();

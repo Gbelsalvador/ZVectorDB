@@ -22,6 +22,7 @@ pub const Manager = struct {
     raft_now_ms: u64 = 0,
     raft_last_heartbeat_ms: u64 = 0,
     raft_last_quorum_ms: u64 = 0,
+    raft_applied_index: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !Manager {
         var manager = Manager{ .allocator = allocator, .io = io, .entries = std.StringHashMap(Entry).init(allocator) };
@@ -121,6 +122,29 @@ pub const Manager = struct {
         self.raft_mutex.lock();
         defer self.raft_mutex.unlock();
         self.raft = raft;
+        self.raft_applied_index = raft.commit_index;
+    }
+
+    pub fn applyRaftCommitted(self: *Manager, io: std.Io) !void {
+        const raft = self.raft orelse return;
+        if (raft.commit_index <= self.raft_applied_index) return;
+        for (raft.entriesBetween(self.raft_applied_index + 1, raft.commit_index + 1)) |entry| {
+            const command = try distributed.decodeSnapshotCommand(entry.payload);
+            const engine = self.get(command.collection) orelse return error.RaftCollectionMissing;
+            try engine.installSnapshot(io, command.snapshot);
+            self.raft_applied_index = entry.index;
+        }
+    }
+
+    pub fn recoverRaftUncommitted(self: *Manager, io: std.Io, raft: *distributed.RaftElection) !void {
+        var index = raft.lastLogIndex();
+        while (index > raft.commit_index) : (index -= 1) {
+            const entry = raft.log.items[@intCast(index - 1)];
+            const command = try distributed.decodeSnapshotCommand(entry.payload);
+            if (command.rollback_snapshot.len == 0) return error.MissingRaftRollbackSnapshot;
+            const engine = self.get(command.collection) orelse return error.RaftCollectionMissing;
+            try engine.installSnapshot(io, command.rollback_snapshot);
+        }
     }
 
     pub fn setClusterToken(self: *Manager, token: []const u8) !void {

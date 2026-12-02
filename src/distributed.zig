@@ -123,7 +123,42 @@ pub const VoteRequest = struct {
 
 pub const VoteResponse = struct { term: u64, voter_id: usize, granted: bool };
 
-pub const PersistentState = struct { term: u64 = 0, voted_for: ?usize = null };
+pub const PersistentState = struct { term: u64 = 0, voted_for: ?usize = null, commit_index: u64 = 0 };
+
+pub const LogEntry = struct { term: u64, index: u64, payload: []const u8 };
+pub const SnapshotCommand = struct { collection: []const u8, snapshot: []const u8, rollback_snapshot: []const u8 };
+
+pub fn encodeSnapshotCommand(allocator: std.mem.Allocator, collection: []const u8, snapshot: []const u8, rollback_snapshot: []const u8) ![]u8 {
+    if (@as(u128, collection.len) > std.math.maxInt(u32)) return error.CollectionNameTooLong;
+    const output = try allocator.alloc(u8, 12 + collection.len + rollback_snapshot.len + snapshot.len);
+    std.mem.writeInt(u32, output[0..4], @intCast(collection.len), .little);
+    std.mem.writeInt(u64, output[4..12], @intCast(rollback_snapshot.len), .little);
+    @memcpy(output[12 .. 12 + collection.len], collection);
+    @memcpy(output[12 + collection.len ..][0..rollback_snapshot.len], rollback_snapshot);
+    @memcpy(output[12 + collection.len + rollback_snapshot.len ..], snapshot);
+    return output;
+}
+
+pub fn decodeSnapshotCommand(payload: []const u8) !SnapshotCommand {
+    if (payload.len < 12) return error.InvalidRaftCommand;
+    const name_size = std.mem.readInt(u32, payload[0..4], .little);
+    const rollback_size = std.mem.readInt(u64, payload[4..12], .little);
+    const name_len = std.math.cast(usize, name_size) orelse return error.InvalidRaftCommand;
+    const rollback_len = std.math.cast(usize, rollback_size) orelse return error.InvalidRaftCommand;
+    if (name_len == 0 or name_len > payload.len - 12 or rollback_len > payload.len - 12 - name_len) return error.InvalidRaftCommand;
+    const previous_start = 12 + name_len;
+    const snapshot_start = previous_start + rollback_len;
+    return .{ .collection = payload[12 .. 12 + name_len], .rollback_snapshot = payload[previous_start..snapshot_start], .snapshot = payload[snapshot_start..] };
+}
+pub const AppendEntriesRequest = struct {
+    term: u64,
+    leader_id: usize,
+    prev_log_index: u64,
+    prev_log_term: u64,
+    entries: []const LogEntry,
+    leader_commit: u64,
+};
+pub const AppendEntriesResponse = struct { term: u64, follower_id: usize, success: bool, match_index: u64 };
 
 /// Storage adapter for the Raft safety-critical state. save_fn must return
 /// only after term/vote are durable (including a flush/fsync).
@@ -131,6 +166,8 @@ pub const RaftStorage = struct {
     context: *anyopaque,
     load_fn: *const fn (*anyopaque) anyerror!PersistentState,
     save_fn: *const fn (*anyopaque, PersistentState) anyerror!void,
+    load_log_fn: *const fn (*anyopaque, std.mem.Allocator) anyerror![]LogEntry,
+    save_log_fn: *const fn (*anyopaque, []const LogEntry) anyerror!void,
 };
 
 /// Atomic file-backed implementation of Raft's term/vote storage. Keep one
@@ -141,7 +178,7 @@ pub const FileRaftStorage = struct {
     path: []const u8,
 
     pub fn adapter(self: *FileRaftStorage) RaftStorage {
-        return .{ .context = self, .load_fn = loadCallback, .save_fn = saveCallback };
+        return .{ .context = self, .load_fn = loadCallback, .save_fn = saveCallback, .load_log_fn = loadLogCallback, .save_log_fn = saveLogCallback };
     }
 
     fn loadCallback(context: *anyopaque) anyerror!PersistentState {
@@ -151,15 +188,18 @@ pub const FileRaftStorage = struct {
             else => return err,
         };
         defer self.allocator.free(bytes);
-        if (bytes.len != 29 or !std.mem.eql(u8, bytes[0..8], "ZVRAFT01")) return error.InvalidRaftState;
-        if (std.mem.readInt(u32, bytes[25..29], .little) != std.hash.Crc32.hash(bytes[0..25])) return error.InvalidRaftState;
+        const previous_format = bytes.len == 29 and std.mem.eql(u8, bytes[0..8], "ZVRAFT01");
+        const current_format = bytes.len == 37 and std.mem.eql(u8, bytes[0..8], "ZVRAFT02");
+        if (!previous_format and !current_format) return error.InvalidRaftState;
+        if (previous_format and std.mem.readInt(u32, bytes[25..29], .little) != std.hash.Crc32.hash(bytes[0..25])) return error.InvalidRaftState;
+        if (current_format and std.mem.readInt(u32, bytes[33..37], .little) != std.hash.Crc32.hash(bytes[0..33])) return error.InvalidRaftState;
         const term = std.mem.readInt(u64, bytes[8..16], .little);
         const has_vote = bytes[16];
         if (has_vote > 1) return error.InvalidRaftState;
         const vote_id = std.mem.readInt(u64, bytes[17..25], .little);
         if (has_vote == 0 and vote_id != 0) return error.InvalidRaftState;
-        if (has_vote == 1 and vote_id > std.math.maxInt(usize)) return error.InvalidRaftState;
-        return .{ .term = term, .voted_for = if (has_vote == 1) @intCast(vote_id) else null };
+        if (has_vote == 1 and std.math.cast(usize, vote_id) == null) return error.InvalidRaftState;
+        return .{ .term = term, .voted_for = if (has_vote == 1) @intCast(vote_id) else null, .commit_index = if (current_format) std.mem.readInt(u64, bytes[25..33], .little) else 0 };
     }
 
     fn saveCallback(context: *anyopaque, state: PersistentState) anyerror!void {
@@ -168,12 +208,13 @@ pub const FileRaftStorage = struct {
         const temp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{self.path});
         defer self.allocator.free(temp_path);
         defer std.Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
-        var bytes: [29]u8 = undefined;
-        @memcpy(bytes[0..8], "ZVRAFT01");
+        var bytes: [37]u8 = undefined;
+        @memcpy(bytes[0..8], "ZVRAFT02");
         std.mem.writeInt(u64, bytes[8..16], state.term, .little);
         bytes[16] = if (state.voted_for == null) 0 else 1;
         std.mem.writeInt(u64, bytes[17..25], if (state.voted_for) |id| @intCast(id) else 0, .little);
-        std.mem.writeInt(u32, bytes[25..29], std.hash.Crc32.hash(bytes[0..25]), .little);
+        std.mem.writeInt(u64, bytes[25..33], state.commit_index, .little);
+        std.mem.writeInt(u32, bytes[33..37], std.hash.Crc32.hash(bytes[0..33]), .little);
         var file = try std.Io.Dir.cwd().createFile(self.io, temp_path, .{});
         var opened = true;
         defer if (opened) file.close(self.io);
@@ -186,6 +227,82 @@ pub const FileRaftStorage = struct {
         opened = false;
         try std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), self.path, self.io);
     }
+
+    fn loadLogCallback(context: *anyopaque, allocator: std.mem.Allocator) anyerror![]LogEntry {
+        const self: *FileRaftStorage = @ptrCast(@alignCast(context));
+        const path = try std.fmt.allocPrint(allocator, "{s}.log", .{self.path});
+        defer allocator.free(path);
+        const data = std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return try allocator.alloc(LogEntry, 0),
+            else => return err,
+        };
+        defer allocator.free(data);
+        if (data.len < 16 or !std.mem.eql(u8, data[0..8], "ZVRLOG02")) return error.InvalidRaftLog;
+        const content = data[0 .. data.len - 4];
+        if (std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little) != std.hash.Crc32.hash(content)) return error.InvalidRaftLog;
+        const count = std.mem.readInt(u32, content[8..12], .little);
+        if (@as(usize, @intCast(count)) > (content.len - 12) / 20) return error.InvalidRaftLog;
+        var entries = try allocator.alloc(LogEntry, @intCast(count));
+        var initialized: usize = 0;
+        errdefer {
+            for (entries[0..initialized]) |entry| allocator.free(entry.payload);
+            allocator.free(entries);
+        }
+        var offset: usize = 12;
+        for (entries, 0..) |*entry, i| {
+            if (content.len -| offset < 20) return error.InvalidRaftLog;
+            const term = std.mem.readInt(u64, content[offset..][0..8], .little);
+            const index = std.mem.readInt(u64, content[offset + 8 ..][0..8], .little);
+            const size = std.mem.readInt(u32, content[offset + 16 ..][0..4], .little);
+            offset += 20;
+            const payload_size: usize = @intCast(size);
+            if (payload_size > content.len - offset or index != @as(u64, @intCast(i + 1))) return error.InvalidRaftLog;
+            entry.* = .{ .term = term, .index = index, .payload = try allocator.dupe(u8, content[offset .. offset + payload_size]) };
+            initialized += 1;
+            offset += payload_size;
+        }
+        if (offset != content.len) return error.InvalidRaftLog;
+        return entries;
+    }
+
+    fn saveLogCallback(context: *anyopaque, entries: []const LogEntry) anyerror!void {
+        const self: *FileRaftStorage = @ptrCast(@alignCast(context));
+        if (@as(u128, entries.len) > std.math.maxInt(u32)) return error.RaftLogTooLarge;
+        const path = try std.fmt.allocPrint(self.allocator, "{s}.log", .{self.path});
+        defer self.allocator.free(path);
+        const temp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path});
+        defer self.allocator.free(temp_path);
+        defer std.Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
+        var encoded = std.ArrayList(u8).empty;
+        defer encoded.deinit(self.allocator);
+        try encoded.appendSlice(self.allocator, "ZVRLOG02");
+        var count_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &count_bytes, @intCast(entries.len), .little);
+        try encoded.appendSlice(self.allocator, &count_bytes);
+        for (entries) |entry| {
+            if (@as(u128, entry.payload.len) > std.math.maxInt(u32)) return error.RaftEntryTooLarge;
+            var header: [20]u8 = undefined;
+            std.mem.writeInt(u64, header[0..8], entry.term, .little);
+            std.mem.writeInt(u64, header[8..16], entry.index, .little);
+            std.mem.writeInt(u32, header[16..20], @intCast(entry.payload.len), .little);
+            try encoded.appendSlice(self.allocator, &header);
+            try encoded.appendSlice(self.allocator, entry.payload);
+        }
+        var checksum_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &checksum_bytes, std.hash.Crc32.hash(encoded.items), .little);
+        try encoded.appendSlice(self.allocator, &checksum_bytes);
+        var file = try std.Io.Dir.cwd().createFile(self.io, temp_path, .{});
+        var opened = true;
+        defer if (opened) file.close(self.io);
+        var buffer: [4096]u8 = undefined;
+        var writer = file.writer(self.io, &buffer);
+        try writer.interface.writeAll(encoded.items);
+        try writer.flush();
+        try file.sync(self.io);
+        file.close(self.io);
+        opened = false;
+        try std.Io.Dir.cwd().rename(temp_path, std.Io.Dir.cwd(), path, self.io);
+    }
 };
 
 pub const VoteTransport = struct {
@@ -193,11 +310,20 @@ pub const VoteTransport = struct {
     request_vote_fn: *const fn (*anyopaque, usize, VoteRequest) anyerror!VoteResponse,
 };
 
+pub const AppendTransport = struct {
+    context: *anyopaque,
+    append_entries_fn: *const fn (*anyopaque, usize, AppendEntriesRequest) anyerror!AppendEntriesResponse,
+};
+
 pub const RaftElection = struct {
     allocator: std.mem.Allocator,
     id: usize,
     members: usize,
     votes_seen: []bool,
+    log: std.ArrayList(LogEntry) = .empty,
+    commit_index: u64 = 0,
+    next_index: []u64,
+    match_index: []u64,
     storage: ?RaftStorage = null,
     election_timeout_ms: u64,
     role: Role = .follower,
@@ -214,11 +340,21 @@ pub const RaftElection = struct {
         if (election_timeout_ms == 0) return error.InvalidTimeout;
         const votes_seen = try allocator.alloc(bool, members);
         @memset(votes_seen, false);
-        return .{ .allocator = allocator, .id = id, .members = members, .votes_seen = votes_seen, .election_timeout_ms = election_timeout_ms };
+        errdefer allocator.free(votes_seen);
+        const next_index = try allocator.alloc(u64, members);
+        @memset(next_index, 1);
+        errdefer allocator.free(next_index);
+        const match_index = try allocator.alloc(u64, members);
+        @memset(match_index, 0);
+        return .{ .allocator = allocator, .id = id, .members = members, .votes_seen = votes_seen, .next_index = next_index, .match_index = match_index, .election_timeout_ms = election_timeout_ms };
     }
 
     pub fn deinit(self: *RaftElection) void {
         self.allocator.free(self.votes_seen);
+        self.allocator.free(self.next_index);
+        self.allocator.free(self.match_index);
+        for (self.log.items) |entry| self.allocator.free(entry.payload);
+        self.log.deinit(self.allocator);
     }
 
     /// Construct from durable state. Use this initializer in a multi-process
@@ -231,11 +367,20 @@ pub const RaftElection = struct {
         self.term = persisted.term;
         self.voted_for = persisted.voted_for;
         self.storage = storage;
+        const restored_log = try storage.load_log_fn(storage.context, allocator);
+        errdefer {
+            for (restored_log) |entry| allocator.free(entry.payload);
+            allocator.free(restored_log);
+        }
+        if (persisted.commit_index > @as(u64, @intCast(restored_log.len))) return error.InvalidRaftCommitIndex;
+        try self.log.appendSlice(allocator, restored_log);
+        self.commit_index = persisted.commit_index;
+        allocator.free(restored_log);
         return self;
     }
 
     fn persist(self: *RaftElection, term: u64, voted_for: ?usize) !void {
-        if (self.storage) |storage| try storage.save_fn(storage.context, .{ .term = term, .voted_for = voted_for });
+        if (self.storage) |storage| try storage.save_fn(storage.context, .{ .term = term, .voted_for = voted_for, .commit_index = self.commit_index });
     }
 
     /// Start a campaign when the election deadline expires. The caller sends
@@ -257,12 +402,14 @@ pub const RaftElection = struct {
         const request = VoteRequest{
             .term = self.term,
             .candidate_id = self.id,
-            .last_log_index = self.last_log_index,
-            .last_log_term = self.last_log_term,
+            .last_log_index = self.lastLogIndex(),
+            .last_log_term = self.lastLogTerm(),
         };
         if (hasQuorum(self.votes_received, self.members)) {
             self.role = .leader;
             self.leader_id = self.id;
+            self.match_index[self.id] = self.lastLogIndex();
+            @memset(self.next_index, self.lastLogIndex() +| 1);
         }
         return request;
     }
@@ -278,8 +425,10 @@ pub const RaftElection = struct {
         if (request.term == self.term and request.candidate_id < self.members and
             (self.voted_for == null or self.voted_for.? == request.candidate_id))
         {
-            const up_to_date = request.last_log_term > self.last_log_term or
-                (request.last_log_term == self.last_log_term and request.last_log_index >= self.last_log_index);
+            const local_last_term = self.lastLogTerm();
+            const local_last_index = self.lastLogIndex();
+            const up_to_date = request.last_log_term > local_last_term or
+                (request.last_log_term == local_last_term and request.last_log_index >= local_last_index);
             if (up_to_date) {
                 try self.persist(self.term, request.candidate_id);
                 self.voted_for = request.candidate_id;
@@ -308,7 +457,153 @@ pub const RaftElection = struct {
         if (hasQuorum(self.votes_received, self.members)) {
             self.role = .leader;
             self.leader_id = self.id;
+            self.match_index[self.id] = self.lastLogIndex();
+            @memset(self.next_index, self.lastLogIndex() +| 1);
         }
+    }
+
+    pub fn lastLogIndex(self: *const RaftElection) u64 {
+        return if (self.log.items.len == 0) self.last_log_index else self.log.items[self.log.items.len - 1].index;
+    }
+
+    pub fn lastLogTerm(self: *const RaftElection) u64 {
+        return if (self.log.items.len == 0) self.last_log_term else self.log.items[self.log.items.len - 1].term;
+    }
+
+    pub fn appendLocal(self: *RaftElection, payload: []const u8) !LogEntry {
+        if (self.role != .leader) return error.NotLeader;
+        if (self.lastLogIndex() == std.math.maxInt(u64)) return error.LogIndexExhausted;
+        const owned = try self.allocator.dupe(u8, payload);
+        errdefer self.allocator.free(owned);
+        const entry = LogEntry{ .term = self.term, .index = self.lastLogIndex() + 1, .payload = owned };
+        try self.log.append(self.allocator, entry);
+        if (self.storage) |storage| storage.save_log_fn(storage.context, self.log.items) catch |err| {
+            _ = self.log.pop();
+            return err;
+        };
+        self.match_index[self.id] = entry.index;
+        return entry;
+    }
+
+    pub fn appendRequest(self: *RaftElection, next: u64) AppendEntriesRequest {
+        const bounded = @min(@max(next, 1), self.lastLogIndex() +| 1);
+        const prev_index = bounded - 1;
+        const prev_term = if (prev_index == 0) 0 else self.log.items[@intCast(prev_index - 1)].term;
+        return .{
+            .term = self.term,
+            .leader_id = self.id,
+            .prev_log_index = prev_index,
+            .prev_log_term = prev_term,
+            .entries = self.log.items[@intCast(prev_index)..],
+            .leader_commit = self.commit_index,
+        };
+    }
+
+    pub fn appendRequestDup(self: *RaftElection, allocator: std.mem.Allocator, next: u64) !AppendEntriesRequest {
+        var request = self.appendRequest(next);
+        const copied = try allocator.alloc(LogEntry, request.entries.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (copied[0..initialized]) |entry| allocator.free(entry.payload);
+            allocator.free(copied);
+        }
+        for (request.entries, 0..) |entry, i| {
+            copied[i] = .{ .term = entry.term, .index = entry.index, .payload = try allocator.dupe(u8, entry.payload) };
+            initialized += 1;
+        }
+        request.entries = copied;
+        return request;
+    }
+
+    pub fn freeAppendRequest(allocator: std.mem.Allocator, request: AppendEntriesRequest) void {
+        for (request.entries) |entry| allocator.free(entry.payload);
+        allocator.free(request.entries);
+    }
+
+    pub fn receiveAppendEntries(self: *RaftElection, request: AppendEntriesRequest, now_ms: u64) !AppendEntriesResponse {
+        if (request.term < self.term or request.leader_id >= self.members)
+            return .{ .term = self.term, .follower_id = self.id, .success = false, .match_index = self.lastLogIndex() };
+        if (request.term > self.term) {
+            try self.persist(request.term, null);
+            self.becomeFollower(request.term);
+        }
+        if (self.leader_id != null and self.leader_id.? != request.leader_id)
+            return .{ .term = self.term, .follower_id = self.id, .success = false, .match_index = self.lastLogIndex() };
+        self.role = .follower;
+        self.leader_id = request.leader_id;
+        self.last_contact_ms = now_ms;
+        if (request.prev_log_index > self.lastLogIndex())
+            return .{ .term = self.term, .follower_id = self.id, .success = false, .match_index = self.lastLogIndex() };
+        if (request.prev_log_index != 0 and self.log.items[@intCast(request.prev_log_index - 1)].term != request.prev_log_term)
+            return .{ .term = self.term, .follower_id = self.id, .success = false, .match_index = request.prev_log_index - 1 };
+        for (request.entries, 0..) |entry, offset| {
+            const expected_index = request.prev_log_index + @as(u64, @intCast(offset)) + 1;
+            if (entry.index != expected_index or entry.term > request.term) return error.InvalidAppendEntries;
+            if (entry.index <= self.lastLogIndex()) {
+                const existing = self.log.items[@intCast(entry.index - 1)];
+                if (existing.term == entry.term) continue;
+                if (entry.index <= self.commit_index) return error.CommittedLogConflict;
+                while (@as(u64, @intCast(self.log.items.len)) >= entry.index) self.allocator.free(self.log.pop().?.payload);
+            }
+            const owned = try self.allocator.dupe(u8, entry.payload);
+            self.log.append(self.allocator, .{ .term = entry.term, .index = entry.index, .payload = owned }) catch |err| {
+                self.allocator.free(owned);
+                return err;
+            };
+        }
+        if (request.entries.len != 0) if (self.storage) |storage| try storage.save_log_fn(storage.context, self.log.items);
+        return .{ .term = self.term, .follower_id = self.id, .success = true, .match_index = self.lastLogIndex() };
+    }
+
+    pub fn commitThrough(self: *RaftElection, index: u64) !void {
+        if (index > self.lastLogIndex()) return error.CommitBeyondLog;
+        if (index <= self.commit_index) return;
+        const previous = self.commit_index;
+        self.commit_index = index;
+        self.persist(self.term, self.voted_for) catch |err| {
+            self.commit_index = previous;
+            return err;
+        };
+    }
+
+    pub fn entriesBetween(self: *const RaftElection, first: u64, end_exclusive: u64) []const LogEntry {
+        const start = @min(first, self.lastLogIndex() +| 1);
+        const end = @min(end_exclusive, self.lastLogIndex() +| 1);
+        if (start >= end) return &.{};
+        return self.log.items[@intCast(start - 1)..@intCast(end - 1)];
+    }
+
+    pub fn receiveAppendEntriesResponse(self: *RaftElection, peer_id: usize, response: AppendEntriesResponse) !void {
+        if (response.term > self.term) {
+            try self.persist(response.term, null);
+            self.becomeFollower(response.term);
+            return;
+        }
+        if (self.role != .leader or response.term != self.term or peer_id >= self.members or peer_id == self.id or response.follower_id != peer_id) return;
+        if (response.success) {
+            self.match_index[peer_id] = @max(self.match_index[peer_id], response.match_index);
+            self.next_index[peer_id] = self.match_index[peer_id] +| 1;
+            var candidate = self.lastLogIndex();
+            while (candidate > self.commit_index) : (candidate -= 1) {
+                const index: usize = @intCast(candidate - 1);
+                if (self.log.items[index].term != self.term) continue;
+                var replicated: usize = 1;
+                for (self.match_index, 0..) |match, member| if (member != self.id and match >= candidate) { replicated += 1; };
+                if (hasQuorum(replicated, self.members)) {
+                    try self.commitThrough(candidate);
+                    break;
+                }
+            }
+        } else {
+            if (self.next_index[peer_id] > 1) self.next_index[peer_id] -= 1;
+        }
+    }
+
+    pub fn replicateToPeer(self: *RaftElection, peer_id: usize, transport: AppendTransport) !void {
+        if (self.role != .leader or peer_id >= self.members or peer_id == self.id) return error.InvalidRaftPeer;
+        const request = self.appendRequest(self.next_index[peer_id]);
+        const response = try transport.append_entries_fn(transport.context, peer_id, request);
+        try self.receiveAppendEntriesResponse(peer_id, response);
     }
 
     /// Accept a leader's AppendEntries/heartbeat term. Log replication and

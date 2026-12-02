@@ -6,6 +6,7 @@ const documents = @import("documents.zig");
 const search = @import("search.zig");
 const json = @import("json.zig");
 const distributed = @import("../distributed.zig");
+const raft_http = @import("raft_http.zig");
 
 pub const Request = struct { method: []const u8, path: []const u8, body: []const u8 = "", internal_peer: bool = false };
 pub const Response = struct { status: u16, body: []u8 };
@@ -36,26 +37,58 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
         const result = raft.receiveVoteRequest(vote_request, now_ms) catch return response(allocator, 503, "{\"error\":\"raft_storage_failure\"}");
         return .{ .status = 200, .body = try std.fmt.allocPrint(allocator, "{{\"term\":{d},\"voter_id\":{d},\"granted\":{s}}}", .{ result.term, result.voter_id, if (result.granted) "true" else "false" }) };
     }
-    if (std.mem.eql(u8, request.path, "/api/v1/internal/raft/heartbeat")) {
+    if (std.mem.eql(u8, request.path, "/api/v1/internal/raft/append")) {
         if (!request.internal_peer or !std.mem.eql(u8, request.method, "POST")) return response(allocator, 404, "{\"error\":\"not_found\"}");
         const raft = manager.raft orelse return response(allocator, 503, "{\"error\":\"raft_disabled\"}");
-        var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
-        defer parsed.deinit();
-        if (parsed.value != .object) return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
-        const term = parsed.value.object.get("term") orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
-        const leader = parsed.value.object.get("leader_id") orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
-        if (term != .integer or leader != .integer or term.integer < 0 or leader.integer < 0) return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
-        const current_term = std.math.cast(u64, term.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
-        const leader_id = std.math.cast(usize, leader.integer) orelse return response(allocator, 400, "{\"error\":\"invalid_heartbeat\"}");
+        if (request.body.len < 48) return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        var offset: usize = 0;
+        const term = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        const leader = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        const prev_index = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        const prev_term = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        const leader_commit = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        const count = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        const entry_count = std.math.cast(usize, count) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        if (entry_count > (request.body.len - 48) / 24) return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        const entries = try allocator.alloc(distributed.LogEntry, entry_count);
+        defer allocator.free(entries);
+        for (entries) |*entry| {
+            const entry_term = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+            const index = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+            const length = readRaftU64(request.body, &offset) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+            const payload_len = std.math.cast(usize, length) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+            if (payload_len > request.body.len - offset) return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+            entry.* = .{ .term = entry_term, .index = index, .payload = request.body[offset .. offset + payload_len] };
+            offset += payload_len;
+        }
+        const leader_id = std.math.cast(usize, leader) orelse return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        if (offset != request.body.len) return response(allocator, 400, "{\"error\":\"invalid_append_entries\"}");
+        manager.write_mutex.lock();
+        defer manager.write_mutex.unlock();
         manager.raft_mutex.lock();
         defer manager.raft_mutex.unlock();
         const now_ms = @atomicLoad(u64, &manager.raft_now_ms, .monotonic);
-        const accepted = raft.receiveLeaderContact(current_term, leader_id, now_ms) catch return response(allocator, 503, "{\"error\":\"raft_storage_failure\"}");
-        return response(allocator, if (accepted) 200 else 409, if (accepted) "{\"accepted\":true}" else "{\"accepted\":false}");
+        const previous_commit = raft.commit_index;
+        const append_request = distributed.AppendEntriesRequest{ .term = term, .leader_id = leader_id, .prev_log_index = prev_index, .prev_log_term = prev_term, .entries = entries, .leader_commit = leader_commit };
+        const result = raft.receiveAppendEntries(append_request, now_ms) catch return response(allocator, 503, "{\"error\":\"raft_storage_failure\"}");
+        if (result.success) {
+            const commit_target = @min(leader_commit, result.match_index);
+            if (commit_target > previous_commit) {
+                for (raft.entriesBetween(previous_commit + 1, commit_target + 1)) |committed| {
+                    const command = distributed.decodeSnapshotCommand(committed.payload) catch return response(allocator, 503, "{\"error\":\"invalid_committed_entry\"}");
+                    const engine = manager.get(command.collection) orelse return response(allocator, 503, "{\"error\":\"raft_collection_missing\"}");
+                    engine.installSnapshot(io, command.snapshot) catch return response(allocator, 503, "{\"error\":\"raft_apply_failed\"}");
+                }
+                raft.commitThrough(commit_target) catch return response(allocator, 503, "{\"error\":\"raft_storage_failure\"}");
+                manager.raft_applied_index = commit_target;
+            }
+        }
+        return .{ .status = 200, .body = try std.fmt.allocPrint(allocator, "{{\"term\":{d},\"follower_id\":{d},\"success\":{s},\"match_index\":{d}}}", .{ result.term, result.follower_id, if (result.success) "true" else "false", result.match_index }) };
     }
     const snapshot_prefix = "/api/v1/internal/snapshot/";
     if (std.mem.startsWith(u8, request.path, snapshot_prefix)) {
         if (!request.internal_peer or !std.mem.eql(u8, request.method, "POST")) return response(allocator, 404, "{\"error\":\"not_found\"}");
+        if (manager.raft != null) return response(allocator, 409, "{\"error\":\"snapshot_requires_raft_commit\"}");
         const name = request.path[snapshot_prefix.len..];
         const engine = manager.get(name) orelse return response(allocator, 404, "{\"error\":\"collection_not_found\"}");
         engine.installSnapshot(io, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_snapshot\"}");
@@ -66,6 +99,7 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
     if (std.mem.eql(u8, request.path, "/api/v1/collections")) {
         if (std.mem.eql(u8, request.method, "GET")) return .{ .status = 200, .body = try collections.list(manager) };
         if (std.mem.eql(u8, request.method, "POST")) {
+            if (manager.raft != null) return response(allocator, 503, "{\"error\":\"collection_changes_not_in_raft_log\"}");
             var parsed = json.parse(allocator, request.body) catch return response(allocator, 400, "{\"error\":\"invalid_json\"}");
             defer parsed.deinit();
             const name = json.stringField(parsed.value, "name") orelse return response(allocator, 400, "{\"error\":\"name_required\"}");
@@ -88,6 +122,7 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
     if (slash == tail.len) {
         if (std.mem.eql(u8, request.method, "GET")) return .{ .status = 200, .body = try collections.get(allocator, manager, collection_name) orelse unreachable };
         if (std.mem.eql(u8, request.method, "DELETE")) {
+            if (manager.raft != null) return response(allocator, 503, "{\"error\":\"collection_changes_not_in_raft_log\"}");
             const deleted = try collections.delete(manager, collection_name);
             return response(allocator, if (deleted) 200 else 404, if (deleted) "{\"deleted\":true}" else "{\"error\":\"collection_not_found\"}");
         }
@@ -194,6 +229,13 @@ pub fn route(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, reques
     return response(allocator, 405, "{\"error\":\"method_not_allowed\"}");
 }
 
+fn readRaftU64(body: []const u8, offset: *usize) ?u64 {
+    if (body.len -| offset.* < 8) return null;
+    const value = std.mem.readInt(u64, body[offset.* ..][0..8], .little);
+    offset.* += 8;
+    return value;
+}
+
 fn isRaftLeader(manager: *Manager) bool {
     manager.raft_mutex.lock();
     defer manager.raft_mutex.unlock();
@@ -218,6 +260,51 @@ fn replicateWrite(allocator: std.mem.Allocator, manager: *Manager, io: std.Io, c
         return replicationPending(allocator, body, peers.len, 1);
     };
     defer allocator.free(snapshot);
+    if (manager.raft) |raft| {
+        const command = try distributed.encodeSnapshotCommand(allocator, collection, snapshot, rollback orelse return error.RaftRollbackSnapshotRequired);
+        defer allocator.free(command);
+        manager.raft_mutex.lock();
+        const entry = raft.appendLocal(command) catch {
+            manager.raft_mutex.unlock();
+            if (rollback) |prior| engine.installSnapshot(io, prior) catch {};
+            return response(allocator, 503, "{\"error\":\"raft_append_failed\"}");
+        };
+        manager.raft_mutex.unlock();
+        var context = raft_http.Context{ .allocator = allocator, .io = io, .peers = peers, .token = manager.cluster_token };
+        const transport = raft_http.appendTransport(&context);
+        for (0..raft.members) |peer| {
+            if (peer == raft.id) continue;
+            for (0..4) |_| {
+                manager.raft_mutex.lock();
+                const append_request = raft.appendRequestDup(allocator, raft.next_index[peer]) catch {
+                    manager.raft_mutex.unlock();
+                    break;
+                };
+                manager.raft_mutex.unlock();
+                const append_response = transport.append_entries_fn(transport.context, peer, append_request) catch {
+                    distributed.RaftElection.freeAppendRequest(allocator, append_request);
+                    break;
+                };
+                distributed.RaftElection.freeAppendRequest(allocator, append_request);
+                manager.raft_mutex.lock();
+                raft.receiveAppendEntriesResponse(peer, append_response) catch {};
+                const replicated = raft.match_index[peer] >= entry.index;
+                manager.raft_mutex.unlock();
+                if (replicated) break;
+            }
+        }
+        manager.raft_mutex.lock();
+        const committed = raft.role == .leader and raft.commit_index >= entry.index;
+        if (committed) manager.applyRaftCommitted(io) catch |err| {
+            manager.raft_mutex.unlock();
+            std.log.err("Committed Raft entry could not be applied: {s}", .{@errorName(err)});
+            return response(allocator, 503, "{\"error\":\"raft_apply_failed\"}");
+        };
+        manager.raft_mutex.unlock();
+        if (committed) return .{ .status = status, .body = body };
+        if (rollback) |prior| engine.installSnapshot(io, prior) catch {};
+        return response(allocator, 503, "{\"error\":\"write_uncommitted\"}");
+    }
     const result = search.replicateSnapshot(allocator, io, peers, manager.cluster_token, collection, snapshot) catch {
         if (rollback) |prior| engine.installSnapshot(io, prior) catch {};
         if (manager.raft != null) return response(allocator, 503, "{\"error\":\"write_uncommitted\"}");

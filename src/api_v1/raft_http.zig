@@ -14,6 +14,53 @@ pub fn transport(context: *Context) distributed.VoteTransport {
     return .{ .context = context, .request_vote_fn = requestVote };
 }
 
+pub fn appendTransport(context: *Context) distributed.AppendTransport {
+    return .{ .context = context, .append_entries_fn = appendEntries };
+}
+
+fn appendEntries(raw_context: *anyopaque, peer_id: usize, request: distributed.AppendEntriesRequest) anyerror!distributed.AppendEntriesResponse {
+    const context: *Context = @ptrCast(@alignCast(raw_context));
+    const endpoint = try peerEndpoint(context, peer_id, "/api/v1/internal/raft/append");
+    defer context.allocator.free(endpoint);
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(context.allocator);
+    try appendU64(context.allocator, &body, request.term);
+    try appendU64(context.allocator, &body, @intCast(request.leader_id));
+    try appendU64(context.allocator, &body, request.prev_log_index);
+    try appendU64(context.allocator, &body, request.prev_log_term);
+    try appendU64(context.allocator, &body, request.leader_commit);
+    try appendU64(context.allocator, &body, @intCast(request.entries.len));
+    for (request.entries) |entry| {
+        try appendU64(context.allocator, &body, entry.term);
+        try appendU64(context.allocator, &body, entry.index);
+        try appendU64(context.allocator, &body, @intCast(entry.payload.len));
+        try body.appendSlice(context.allocator, entry.payload);
+    }
+    const response_body = try search.requestPeerMethod(context.allocator, context.io, endpoint, context.token, body.items, "application/octet-stream", 200);
+    defer context.allocator.free(response_body);
+    var parsed = try json.parse(context.allocator, response_body);
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidAppendResponse;
+    const obj = parsed.value.object;
+    const term = obj.get("term") orelse return error.InvalidAppendResponse;
+    const follower = obj.get("follower_id") orelse return error.InvalidAppendResponse;
+    const success = obj.get("success") orelse return error.InvalidAppendResponse;
+    const matched = obj.get("match_index") orelse return error.InvalidAppendResponse;
+    if (term != .integer or follower != .integer or success != .bool or matched != .integer or term.integer < 0 or follower.integer < 0 or matched.integer < 0) return error.InvalidAppendResponse;
+    return .{
+        .term = std.math.cast(u64, term.integer) orelse return error.InvalidAppendResponse,
+        .follower_id = std.math.cast(usize, follower.integer) orelse return error.InvalidAppendResponse,
+        .success = success.bool,
+        .match_index = std.math.cast(u64, matched.integer) orelse return error.InvalidAppendResponse,
+    };
+}
+
+fn appendU64(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &bytes, value, .little);
+    try out.appendSlice(allocator, &bytes);
+}
+
 pub fn sendHeartbeat(context: *Context, peer_id: usize, term: u64, leader_id: usize) !void {
     const endpoint = try peerEndpoint(context, peer_id, "/api/v1/internal/raft/heartbeat");
     defer context.allocator.free(endpoint);

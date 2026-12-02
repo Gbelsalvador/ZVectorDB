@@ -113,6 +113,7 @@ pub fn main(init: std.process.Init) !void {
             var raft_storage = Distributed.FileRaftStorage{ .io = init.io, .allocator = allocator, .path = state_path };
             var raft = try Distributed.RaftElection.initWithStorage(allocator, node_id, members, 700 + @as(u64, @intCast(node_id)) * 173, raft_storage.adapter());
             defer raft.deinit();
+            try manager.recoverRaftUncommitted(init.io, &raft);
             manager.attachRaft(&raft);
         }
         if (!std.mem.eql(u8, bind_address, "127.0.0.1") and !std.mem.eql(u8, bind_address, "::1") and manager.cluster_token == null)
